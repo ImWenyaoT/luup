@@ -1,35 +1,34 @@
+import { openEnabledMcpSession } from "../seams/mcp.ts";
+import { createLanguageModel } from "../seams/providers.ts";
 import type { LanguageModel } from "ai";
-
-import { createForestAssessor } from "./engine/assessor.ts";
+import { runPreviewAssignment } from "./executor/deterministic.ts";
 import { ResearchEngine } from "./engine/engine.ts";
-import { createMemoryRepos } from "./engine/memory-repos.ts";
-import type { EngineEmit, EnginePorts } from "./engine/ports.ts";
+import type { EnginePorts } from "./engine/ports.ts";
 import { createWorkerExecutor } from "./executor/workers.ts";
-import type { BrowserRunner } from "./tools/browser.ts";
-
-export type CreateResearchRuntimeOptions = {
-  model: LanguageModel;
-  browserRunner?: BrowserRunner;
-  emit?: EngineEmit;
-  clock?: () => Date;
-  /** 测试注入：替换部分端口。 */
-  ports?: Partial<EnginePorts>;
+import type { ResearchDocument } from "./tools/documents.ts";
+export type RuntimeOptions = Pick<EnginePorts, "webFetcher" | "emit" | "clock" | "openMcpSession" | "repos"> & {
+  runtime?: "live" | "deterministic";
+  model?: LanguageModel;
+  executor?: EnginePorts["executor"];
+  documents?: readonly ResearchDocument[];
 };
 
-/** Autoresearch 组合根（形制学 superagent Runtime）：拼装 Engine 端口，不编排业务。 */
-export function createResearchRuntime(options: CreateResearchRuntimeOptions): ResearchEngine {
-  const repos = options.ports?.repos ?? createMemoryRepos();
-  const ports: EnginePorts = {
-    assessor: options.ports?.assessor ?? createForestAssessor(),
-    executor: options.ports?.executor ?? createWorkerExecutor(),
-    repos,
-    model: options.ports?.model ?? options.model,
-    browserRunner: options.ports?.browserRunner ?? options.browserRunner,
-    emit: options.ports?.emit ?? options.emit,
-    clock: options.ports?.clock ?? options.clock,
-  };
-  return new ResearchEngine(ports);
+export function createResearchRuntime({
+  documents = [],
+  model,
+  runtime,
+  executor,
+  openMcpSession,
+  ...options
+}: RuntimeOptions): ResearchEngine {
+  const preview = runtime === "deterministic";
+  const documentOnly = documents.length > 0;
+  return new ResearchEngine({
+    ...options,
+    retrievalRoles: documentOnly ? ["literature"] : undefined,
+    executor:
+      executor ?? (preview ? runPreviewAssignment : createWorkerExecutor(model ?? createLanguageModel(), documents)),
+    openMcpSession:
+      documentOnly || preview ? undefined : (openMcpSession ?? (executor ? undefined : openEnabledMcpSession)),
+  });
 }
-
-export { ResearchEngine } from "./engine/engine.ts";
-export type { RunResearchResult } from "./engine/engine.ts";

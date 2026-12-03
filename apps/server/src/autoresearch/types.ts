@@ -2,7 +2,7 @@
 
 export type EvidenceHit = {
   evidenceId: string;
-  source: "arxiv" | "crossref" | "web";
+  source: "arxiv" | "crossref" | "web" | "mcp" | "document";
   query: string;
   title: string;
   locator: string;
@@ -27,6 +27,5 @@ export type AutoresearchGate = {
 
 export type AutoresearchRuntime = {
   evidence: EvidenceHit[];
-  critiques: CritiqueResult[];
-  browserCommands: string[];
+  evidencePrefix?: string;
 };

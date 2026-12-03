@@ -32,6 +32,8 @@ export type Assignment = {
   role: Exclude<ResearchRole, "main">;
   status: AssignmentStatus;
   sessionId: string;
+  round?: number;
+  gaps?: string[];
   report: WorkerReport | null;
   error: string | null;
   startedAt: string | null;
@@ -60,4 +62,17 @@ export function nowIso(clock: () => Date = () => new Date()): string {
 
 export function newId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+}
+
+/** Only a report that collected evidence or cites a frozen source can enter the delivery. */
+export function groundedDrafts(ticket: ResearchTicket, round: number) {
+  const knownIds = new Set(ticket.evidence.map((hit) => hit.evidenceId));
+  return ticket.assignments.flatMap((assignment) => {
+    const report = assignment.report;
+    if (assignment.round !== round || assignment.role === "critic" || !report?.summary.trim()) return [];
+    const citesSource = [...report.summary.matchAll(/\[([^\]]+)\]/g)].some((match) =>
+      match[1]!.split(/[,，\s]+/).some((id) => knownIds.has(id)),
+    );
+    return report.evidence.length || citesSource ? [report] : [];
+  });
 }

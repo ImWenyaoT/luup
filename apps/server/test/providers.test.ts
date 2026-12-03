@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, test } from "vitest";
 
 import {
   clearProviderOverride,
+  configureProviderStore,
   createLanguageModel,
   providerConfigStatus,
   resolveModelId,
@@ -15,6 +19,7 @@ const ENV_KEYS = [
   "LUUP_API_KEY",
   "LUUP_BASE_URL",
   "LUUP_API_SURFACE",
+  "LUUP_PROVIDER_CONFIG_PATH",
   "OPENAI_API_KEY",
   "OPENAI_BASE_URL",
   "DEEPSEEK_API_KEY",
@@ -28,15 +33,17 @@ let saved: Record<string, string | undefined>;
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   for (const key of ENV_KEYS) delete process.env[key];
+  configureProviderStore({ path: null });
   clearProviderOverride();
 });
 
 afterEach(() => {
+  configureProviderStore({ path: null });
+  clearProviderOverride();
   for (const key of ENV_KEYS) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
-  clearProviderOverride();
 });
 
 test("缺凭据 → missing_credential", () => {
@@ -97,4 +104,32 @@ test("切换 provider 丢弃旧 key/base/model，不串到新家", () => {
   assert.equal(status.model_id, "gpt-5.4");
   assert.equal(status.api_surface, "responses");
   assert.equal(status.base_url, null);
+});
+
+test("本地配置文件持久化与 clearProviderOverride 清理", () => {
+  const dir = mkdtempSync(join(tmpdir(), "luup-prov-cfg-"));
+  try {
+    const filePath = join(dir, "provider-config.json");
+    configureProviderStore({ path: filePath });
+    setProviderOverride({
+      provider: "openai-compatible",
+      apiKey: "sk-persisted",
+      baseUrl: "https://compat.example/v1",
+      modelId: "qwen3.8-max",
+      apiSurface: "chat",
+    });
+
+    // 重新指向同一文件，验证懒加载恢复
+    configureProviderStore({ path: filePath });
+    const restored = providerConfigStatus();
+    assert.equal(restored.provider, "openai-compatible");
+    assert.equal(restored.credential, "override");
+    assert.equal(restored.model_id, "qwen3.8-max");
+    assert.equal(restored.base_url, "https://compat.example/v1");
+
+    clearProviderOverride();
+    assert.equal(providerConfigStatus().credential, "absent");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

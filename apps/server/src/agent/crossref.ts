@@ -1,5 +1,14 @@
-import type { EvidenceStatus } from "./contracts.ts";
 import { createRateLimiter } from "./rate-limit.ts";
+
+export type EvidenceStatus =
+  | "succeeded"
+  | "partial"
+  | "empty"
+  | "refused"
+  | "rate_limited"
+  | "source_unavailable"
+  | "timeout"
+  | "failed";
 
 export type CrossrefRecord = {
   doi: string;
@@ -29,15 +38,24 @@ const USER_AGENT = `luup/0.1 (https://github.com/ImWenyaoT/luup; mailto:${CONTAC
 
 const acquire = createRateLimiter(MIN_INTERVAL_MS);
 
-/** DOI 精确反查失败。404 由 resolveCrossrefDoi 返回 null；其余网络/服务故障抛出此类。 */
-export class CrossrefLookupError extends Error {
-  override readonly name = "CrossrefLookupError";
-}
-
 function textOf(value: unknown): string {
   if (typeof value === "string") return value.replace(/\s+/g, " ").trim();
   if (Array.isArray(value)) return textOf(value[0]);
   return "";
+}
+
+function normalizeDoiForLookup(value: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value.trim());
+  } catch {
+    return null;
+  }
+  const normalized = decoded
+    .replace(/^doi:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  return /^10\.\d{4,9}\/\S+$/i.test(normalized) ? normalized : null;
 }
 
 function toRecord(item: unknown): CrossrefRecord | null {
@@ -167,60 +185,4 @@ export async function searchCrossref(
     records,
     execution,
   };
-}
-
-function normalizeDoiForLookup(value: string): string | null {
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(value.trim());
-  } catch {
-    return null;
-  }
-  const normalized = decoded
-    .replace(/^doi:\s*/i, "")
-    .trim()
-    .toLowerCase();
-  return /^10\.\d{4,9}\/\S+$/i.test(normalized) ? normalized : null;
-}
-
-/** 按一个 DOI 精确读取 Crossref `/works/{doi}`，绝不退化成关键词 search。 */
-export async function resolveCrossrefDoi(
-  rawDoi: string,
-  options: { fetchImpl?: typeof fetch; minIntervalMs?: number; signal?: AbortSignal } = {},
-): Promise<CrossrefRecord | null> {
-  const doi = normalizeDoiForLookup(rawDoi);
-  if (doi === null) return null;
-  const doFetch = options.fetchImpl ?? fetch;
-  const url = new URL(`${ENDPOINT}/${encodeURIComponent(doi)}`);
-
-  await acquire(options.minIntervalMs, options.signal);
-  let response: Response;
-  try {
-    const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
-    response = await doFetch(url, {
-      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
-      headers: { "user-agent": USER_AGENT },
-    });
-  } catch (error) {
-    if (options.signal?.aborted) throw error;
-    throw new CrossrefLookupError(
-      `Crossref DOI lookup failed: ${error instanceof Error ? error.message : String(error)}`,
-      {
-        cause: error,
-      },
-    );
-  }
-
-  if (response.status === 404) return null;
-  if (!response.ok) throw new CrossrefLookupError(`Crossref DOI lookup returned HTTP ${response.status}`);
-
-  let item: unknown;
-  try {
-    item = ((await response.json()) as { message?: unknown })?.message;
-  } catch (error) {
-    throw new CrossrefLookupError("Crossref DOI lookup returned unparsable JSON", { cause: error });
-  }
-  const record = toRecord(item);
-  if (record === null || normalizeDoiForLookup(record.doi) !== doi) return null;
-  return record;
 }

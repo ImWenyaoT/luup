@@ -1,42 +1,37 @@
-import type { LanguageModel } from "ai";
+import type { ToolSet } from "ai";
 
+import type { McpToolSession } from "../../seams/mcp.ts";
 import type { Assignment, ResearchTicket, WorkerReport } from "../domain.ts";
-import type { AutoresearchGate } from "../types.ts";
-import type { BrowserRunner } from "../tools/browser.ts";
-import type { SessionLog } from "../session/log.ts";
-
-export type Assessor = {
-  assess(ticket: ResearchTicket): AutoresearchGate;
-};
+import type { SessionRecord } from "../session/events.ts";
+import type { WebFetcher } from "../tools/web.ts";
+import type { AutoresearchRuntime } from "../types.ts";
 
 export type ExecutorLaunchInput = {
   ticket: ResearchTicket;
   assignment: Assignment;
-  session: SessionLog;
-  model: LanguageModel;
-  browserRunner?: BrowserRunner;
+  session: SessionRecord;
+  webFetcher?: WebFetcher;
+  bindMcpTools?: (runtime: AutoresearchRuntime) => ToolSet;
   abortSignal?: AbortSignal;
 };
 
-export type WorkerExecutor = {
-  run(input: ExecutorLaunchInput): Promise<WorkerReport>;
-};
+export type WorkerExecutor = (
+  input: ExecutorLaunchInput,
+) => Promise<Pick<WorkerReport, "summary" | "evidence" | "critique">>;
 
 export type ResearchRepositories = {
   saveTicket(ticket: ResearchTicket): void;
-  getTicket(id: string): ResearchTicket | null;
-  saveSession(session: SessionLog): void;
-  getSession(id: string): SessionLog | null;
+  saveSession(session: SessionRecord): void;
 };
 
 export type EngineEmit = (event: { type: string; ticketId: string; detail?: Record<string, unknown> }) => void;
 
 export type EnginePorts = {
-  assessor: Assessor;
+  retrievalRoles?: readonly ("literature" | "web")[];
   executor: WorkerExecutor;
-  repos: ResearchRepositories;
-  model: LanguageModel;
-  browserRunner?: BrowserRunner;
+  repos?: ResearchRepositories;
+  webFetcher?: WebFetcher;
+  openMcpSession?: () => Promise<McpToolSession>;
   emit?: EngineEmit;
   clock?: () => Date;
 };

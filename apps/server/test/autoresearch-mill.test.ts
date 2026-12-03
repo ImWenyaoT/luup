@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { onTestFinished, test } from "vitest";
 
 import { ResearchMill } from "../src/autoresearch/mill/mill.ts";
-import { createMemoryPaperStore } from "../src/autoresearch/mill/paper-store.ts";
+import { createFsPaperStore, createMemoryPaperStore } from "../src/autoresearch/mill/paper-store.ts";
 import { MillRegistry } from "../src/autoresearch/mill/registry.ts";
-import type { RunResearchResult } from "../src/autoresearch/runtime.ts";
+import type { RunResearchResult } from "../src/autoresearch/engine/engine.ts";
 import type { ResearchTicket } from "../src/autoresearch/domain.ts";
-import { Harness } from "../src/harness.ts";
+import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 import { createApp } from "../src/server.ts";
-import { SqliteStore } from "../src/store/store.ts";
 
 function verifiedResult(question: string, n: number): RunResearchResult {
   const ticket: ResearchTicket = {
@@ -43,7 +45,7 @@ function verifiedResult(question: string, n: number): RunResearchResult {
     createdAt: new Date().toISOString(),
     finishedAt: new Date().toISOString(),
   };
-  return { ticket, deliveryText: ticket.deliveryText!, sessions: [] };
+  return { ticket, deliveryText: ticket.deliveryText! };
 }
 
 function rejectedResult(question: string, n: number): RunResearchResult {
@@ -69,7 +71,7 @@ function rejectedResult(question: string, n: number): RunResearchResult {
     createdAt: new Date().toISOString(),
     finishedAt: new Date().toISOString(),
   };
-  return { ticket, deliveryText: ticket.deliveryText!, sessions: [] };
+  return { ticket, deliveryText: ticket.deliveryText! };
 }
 
 test("ResearchMill：产量门达标才 completed", async () => {
@@ -123,15 +125,14 @@ test("ResearchMill：票用尽未达产量 → exhausted", async () => {
 });
 
 test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
-  const store = new SqliteStore(":memory:");
-  const harness = new Harness(store, async () => {
-    throw new Error("unused");
-  });
+  const store = new AutoresearchStore(":memory:");
   let n = 0;
   const registry = new MillRegistry({
     runtime: "deterministic",
+    store,
     createMill: () =>
       new ResearchMill({
+        onUpdate: (snap) => store.saveMillSnapshot(snap),
         engine: {
           async runResearch(question) {
             n += 1;
@@ -142,7 +143,6 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
   });
   const server = createApp({
     store,
-    harness,
     runtime: "deterministic",
     mill: { registry },
   });
@@ -180,4 +180,35 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(status, "completed");
+
+  // 新 MillRegistry 读取同一 store 可恢复上次战役快照
+  const restored = new MillRegistry({ runtime: "deterministic", store });
+  assert.equal(restored.status().status, "completed");
+
+  // createFsPaperStore 真实落盘验证
+  const dir = mkdtempSync(join(tmpdir(), "luup-fs-paper-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const fsStore = createFsPaperStore(dir);
+  const { path: savedPath } = fsStore.save({
+    id: "paper_fs_1",
+    ticketId: "t_fs_1",
+    title: "FS Draft",
+    abstract: "Abs",
+    bodyMarkdown: "# FS Draft\n\nBody",
+    evidenceIds: ["lit_0001"],
+    createdAt: "2026-11-26T00:00:00Z",
+  });
+  assert.match(readFileSync(savedPath, "utf8"), /FS Draft/);
+
+  // 真实 MillRegistry deterministic 启动与 stop
+  const detRegistry = new MillRegistry({ runtime: "deterministic", store, paperStore: fsStore });
+  const startedDet = detRegistry.start({
+    topic: "det smoke",
+    seedQuestions: ["q?"],
+    targetPapers: 1,
+    maxTickets: 2,
+  });
+  assert.equal(startedDet.status, "running");
+  const stoppedDet = await detRegistry.stop();
+  assert.ok(["stopped", "exhausted"].includes(stoppedDet.status));
 });

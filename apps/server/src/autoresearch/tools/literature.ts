@@ -7,7 +7,7 @@ import type { AutoresearchRuntime, EvidenceHit } from "../types.ts";
 
 function nextEvidenceId(runtime: AutoresearchRuntime): string {
   // lit_ 前缀：与 web 工人错开，避免 Engine 合并时 ID 碰撞。
-  return `lit_${String(runtime.evidence.length + 1).padStart(4, "0")}`;
+  return `${runtime.evidencePrefix ?? ""}lit_${String(runtime.evidence.length + 1).padStart(4, "0")}`;
 }
 
 function pushHit(runtime: AutoresearchRuntime, hit: Omit<EvidenceHit, "evidenceId">): EvidenceHit {
@@ -32,7 +32,7 @@ export function createLiteratureTools(runtime: AutoresearchRuntime) {
             title: item.title,
             locator: `arxiv:${item.arxivId}`,
             url: item.url,
-            summary: item.summary.slice(0, 600),
+            summary: item.summary.slice(0, 3000),
           });
           return {
             evidence_id: hit.evidenceId,

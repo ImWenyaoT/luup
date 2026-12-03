@@ -7,11 +7,13 @@
   "main": "dist/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "stage": "node scripts/stage-resources.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "dev": "pnpm run build && electron .",
     "start": "pnpm run build && electron .",
-    "pack:dir": "pnpm run build && electron-builder --dir"
+    "pack:dir": "pnpm run build && pnpm run stage && electron-builder --dir",
+    "pack:mac": "pnpm run build && pnpm run stage && electron-builder --mac"
   },
   "dependencies": {},
   "devDependencies": {
@@ -24,12 +26,23 @@
   "build": {
     "appId": "app.luup.autoresearch",
     "productName": "Luup Autoresearch",
+    "icon": "build/icon.png",
     "directories": {
       "output": "release"
     },
     "files": [
       "dist/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/server",
+        "to": "server"
+      },
+      {
+        "from": "resources/web",
+        "to": "web"
+      }
     ],
     "extraMetadata": {
       "main": "dist/main.js"
@@ -42,9 +55,14 @@
     },
     "mac": {
       "target": [
+        "dmg",
         "dir"
       ],
-      "category": "public.app-category.productivity"
+      "category": "public.app-category.productivity",
+      "identity": null
+    },
+    "dmg": {
+      "sign": false
     },
     "win": {
       "target": [

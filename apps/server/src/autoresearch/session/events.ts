@@ -1,7 +1,7 @@
 /** Session 事件词汇（形制学 dsh：durable facts；模型可见 ⇒ 必须入日志）。 */
 
 import type { CritiqueResult, EvidenceHit } from "../types.ts";
-import type { ResearchRole } from "../domain.ts";
+import { newId, nowIso, type ResearchRole } from "../domain.ts";
 
 export type SessionEvent =
   | { type: "turn/start"; turnId: string; at: string }
@@ -45,3 +45,11 @@ export type SessionRecord = {
   events: SessionEvent[];
   createdAt: string;
 };
+
+export function createSession(
+  role: ResearchRole,
+  clock: () => Date,
+  parentSessionId: string | null = null,
+): SessionRecord {
+  return { id: newId(`sess_${role}`), role, parentSessionId, events: [], createdAt: nowIso(clock) };
+}

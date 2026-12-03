@@ -20,9 +20,23 @@ function resolveApiOrigin(phase: string): string {
 }
 
 export default function nextConfig(phase: string): NextConfig {
+  if (process.env.LUUP_WEB_STATIC_EXPORT === "1") {
+    return {
+      output: "export",
+      images: { unoptimized: true },
+      experimental: {
+        // Astryx：webpack 下避免 Server Component 从包根拉全量；Turbopack 也无害。
+        optimizePackageImports: ["@astryxdesign/core"],
+      },
+    };
+  }
   const apiOrigin = resolveApiOrigin(phase);
   return {
+    devIndicators: false,
     experimental: {
+      // 本地推理的单个检索步骤可能超过 Next 默认的 30 秒代理空闲超时。
+      proxyTimeout: 15 * 60 * 1000,
+      proxyClientMaxBodySize: "17mb",
       // Astryx：webpack 下避免 Server Component 从包根拉全量；Turbopack 也无害。
       optimizePackageImports: ["@astryxdesign/core"],
     },

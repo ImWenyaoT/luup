@@ -49,6 +49,7 @@ export type MillSnapshot = {
   quantity: QuantityGate;
   maxTickets: number;
   ticketsStarted: number;
+  currentActivity?: string | null;
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
