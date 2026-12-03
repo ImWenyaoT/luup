@@ -44,7 +44,7 @@ test("createLiteratureTools 检索 arXiv 与 Crossref 并冻结证据 ID", async
     }),
   );
 
-  const runtime: AutoresearchRuntime = { evidence: [], critiques: [], webFetches: [] };
+  const runtime: AutoresearchRuntime = { evidence: [] };
   const tools = createLiteratureTools(runtime);
   const toolOpts = (toolCallId: string) => ({ toolCallId, messages: [], context: undefined as never });
 

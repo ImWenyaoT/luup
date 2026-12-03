@@ -1,43 +1,15 @@
-import { createUIMessageStream, createUIMessageStreamResponse, type LanguageModel, type UIMessage } from "ai";
-import { MockLanguageModelV4 } from "ai/test";
+import { createUIMessageStream, createUIMessageStreamResponse, type UIMessage } from "ai";
 
-import { createLanguageModel, providerConfigStatus } from "../seams/providers.ts";
-import { documentPlugin, type ResearchDocument } from "./tools/documents.ts";
+import { providerConfigStatus } from "../seams/providers.ts";
+import type { ResearchDocument } from "./tools/documents.ts";
 import type { ResearchTicket } from "./domain.ts";
 import type { EngineEmit, ResearchRepositories } from "./engine/ports.ts";
-import { createDeterministicWorkerExecutor } from "./executor/deterministic.ts";
-import { createResearchRuntime } from "./runtime.ts";
-import type { RunResearchResult } from "./engine/engine.ts";
+import { createResearchRuntime, type RuntimeOptions } from "./runtime.ts";
+import type { ResearchEngine } from "./engine/engine.ts";
 import type { WebFetcher } from "./tools/web.ts";
 
-const DET_USAGE = {
-  inputTokens: { total: 0, noCache: 0, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 0, text: 0, reasoning: undefined },
-};
-
-/** deterministic 路径不碰真实模型；端口仍要一个 LanguageModel 占位。 */
-function stubDeterministicModel(): LanguageModel {
-  return new MockLanguageModelV4({
-    doGenerate: {
-      content: [{ type: "text", text: "[deterministic stub]" }],
-      finishReason: { unified: "stop", raw: undefined },
-      usage: DET_USAGE,
-      warnings: [],
-    },
-  });
-}
-
 export type AutoresearchChatDeps = {
-  /** 测试注入：跳过 live provider / 控制 Engine。 */
-  createEngine?: (input: {
-    model: LanguageModel;
-    webFetcher?: WebFetcher;
-    emit?: EngineEmit;
-    repos?: ResearchRepositories;
-  }) => {
-    runResearch: (question: string, options?: { abortSignal?: AbortSignal }) => Promise<RunResearchResult>;
-  };
-  resolveModel?: typeof createLanguageModel;
+  createEngine?: (options: RuntimeOptions) => Pick<ResearchEngine, "runResearch">;
   webFetcher?: WebFetcher;
   repos?: ResearchRepositories;
   runtime?: "live" | "deterministic";
@@ -152,21 +124,6 @@ export async function handleAutoresearchChat(
     return Response.json({ error: "empty_question" }, { status: 422 });
   }
 
-  const resolveModel =
-    deps.resolveModel ?? (runtime === "deterministic" ? stubDeterministicModel : createLanguageModel);
-  const model = resolveModel();
-  const buildEngine =
-    deps.createEngine ??
-    ((input: { model: LanguageModel; webFetcher?: WebFetcher; emit?: EngineEmit; repos?: ResearchRepositories }) =>
-      createResearchRuntime({
-        model: input.model,
-        plugins: documents.length ? [documentPlugin(documents)] : undefined,
-        webFetcher: input.webFetcher,
-        emit: input.emit,
-        repos: input.repos,
-        executor: runtime === "deterministic" ? createDeterministicWorkerExecutor() : undefined,
-      }));
-
   const stream = createUIMessageStream({
     onError: (err) => (err instanceof Error ? err.message : "An error occurred."),
     execute: async ({ writer }) => {
@@ -180,14 +137,14 @@ export async function handleAutoresearchChat(
           delta: formatEngineEvent(event),
         });
       };
-      const engine = buildEngine({
-        model,
-        webFetcher: deps.webFetcher,
-        emit,
-        repos: deps.repos,
-      });
-
       try {
+        const engine = (deps.createEngine ?? createResearchRuntime)({
+          runtime,
+          documents,
+          webFetcher: deps.webFetcher,
+          emit,
+          repos: deps.repos,
+        });
         const { deliveryText, ticket } = await engine.runResearch(question, {
           abortSignal: request.signal,
         });

@@ -6,7 +6,7 @@ import { afterEach, test } from "vitest";
 
 import type { ResearchTicket } from "../src/autoresearch/domain.ts";
 import type { MillSnapshot, PaperDraft } from "../src/autoresearch/mill/types.ts";
-import { SessionLog } from "../src/autoresearch/session/log.ts";
+import { DatabaseSync } from "node:sqlite";
 import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 
 const cleanups: Array<() => void> = [];
@@ -23,9 +23,13 @@ test("AutoresearchStore 读写 tickets / sessions / papers / mill_runs 并支持
   const store1 = new AutoresearchStore(dbPath);
   assert.equal(store1.isReady(), true);
 
-  const session = new SessionLog("main", { id: "sess_1", createdAt: "2026-11-26T00:00:00.000Z" });
-  session.append({ type: "user/message", text: "What is X?", at: "2026-11-26T00:00:01.000Z" });
-  store1.saveSession(session);
+  store1.saveSession({
+    id: "sess_1",
+    role: "main",
+    parentSessionId: null,
+    createdAt: "2026-11-26T00:00:00.000Z",
+    events: [{ type: "user/message", text: "What is X?", at: "2026-11-26T00:00:01.000Z" }],
+  });
 
   const ticket: ResearchTicket = {
     id: "ticket_1",
@@ -76,13 +80,22 @@ test("AutoresearchStore 读写 tickets / sessions / papers / mill_runs 并支持
   const store2 = new AutoresearchStore(dbPath);
   cleanups.push(() => store2.close());
 
-  assert.equal(store2.getTicket("missing"), null);
-  assert.equal(store2.getTicket("ticket_1")?.deliveryText, "Verified answer");
   assert.equal(store2.listTickets().length, 1);
-
-  assert.equal(store2.getSession("missing"), null);
-  const restoredSession = store2.getSession("sess_1");
-  assert.equal(restoredSession?.record.events.length, 1);
+  const persisted = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(
+      persisted.prepare("SELECT delivery_text FROM tickets WHERE id = ?").get(ticket.id)?.delivery_text,
+      ticket.deliveryText,
+    );
+    assert.equal(
+      persisted
+        .prepare("SELECT json_extract(events_json, '$[0].text') AS text FROM sessions WHERE id = ?")
+        .get(ticket.mainSessionId)?.text,
+      ticket.question,
+    );
+  } finally {
+    persisted.close();
+  }
 
   assert.equal(store2.getPaper("missing"), null);
   assert.equal(store2.listPapers().length, 1);

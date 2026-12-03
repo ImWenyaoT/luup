@@ -1,23 +1,34 @@
 import { openEnabledMcpSession } from "../seams/mcp.ts";
-import { createForestAssessor } from "./engine/assessor.ts";
+import { createLanguageModel } from "../seams/providers.ts";
+import type { LanguageModel } from "ai";
+import { runPreviewAssignment } from "./executor/deterministic.ts";
 import { ResearchEngine } from "./engine/engine.ts";
-import { createMemoryRepos } from "./engine/memory-repos.ts";
 import type { EnginePorts } from "./engine/ports.ts";
 import { createWorkerExecutor } from "./executor/workers.ts";
-import type { ResearchToolPlugin } from "./tools/plugins.ts";
-type RuntimeOptions = Pick<EnginePorts, "model" | "webFetcher" | "emit" | "clock" | "openMcpSession"> &
-  Partial<Pick<EnginePorts, "executor" | "repos">> & { plugins?: readonly ResearchToolPlugin[] };
+import type { ResearchDocument } from "./tools/documents.ts";
+export type RuntimeOptions = Pick<EnginePorts, "webFetcher" | "emit" | "clock" | "openMcpSession" | "repos"> & {
+  runtime?: "live" | "deterministic";
+  model?: LanguageModel;
+  executor?: EnginePorts["executor"];
+  documents?: readonly ResearchDocument[];
+};
 
-export function createResearchRuntime({ plugins, ...options }: RuntimeOptions): ResearchEngine {
-  const roles = plugins && [...new Set(plugins.map((plugin) => plugin.role))];
-  if (roles?.length === 0) throw new Error("Empty research profile");
-  const needsMcp = !options.executor && (!plugins || plugins.some((plugin) => plugin.id === "mcp"));
+export function createResearchRuntime({
+  documents = [],
+  model,
+  runtime,
+  executor,
+  openMcpSession,
+  ...options
+}: RuntimeOptions): ResearchEngine {
+  const preview = runtime === "deterministic";
+  const documentOnly = documents.length > 0;
   return new ResearchEngine({
     ...options,
-    retrievalRoles: roles,
-    assessor: createForestAssessor(),
-    executor: options.executor ?? createWorkerExecutor(plugins),
-    repos: options.repos ?? createMemoryRepos(),
-    openMcpSession: options.openMcpSession ?? (needsMcp ? openEnabledMcpSession : undefined),
+    retrievalRoles: documentOnly ? ["literature"] : undefined,
+    executor:
+      executor ?? (preview ? runPreviewAssignment : createWorkerExecutor(model ?? createLanguageModel(), documents)),
+    openMcpSession:
+      documentOnly || preview ? undefined : (openMcpSession ?? (executor ? undefined : openEnabledMcpSession)),
   });
 }

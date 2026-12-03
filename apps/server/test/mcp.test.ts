@@ -145,7 +145,7 @@ test("probeMcpServer 与 openEnabledMcpSession：超时/异常降级、冻结 mc
   assert.equal(session.warnings.length, 1);
   assert.match(session.warnings[0]!, /Broken Stdio/);
 
-  const runtime: AutoresearchRuntime = { evidence: [], critiques: [], webFetches: [] };
+  const runtime: AutoresearchRuntime = { evidence: [] };
   const bound = session.bindTools(runtime);
   const exec = bound.mcp__docs_srv__search_docs?.execute as
     | ((input: unknown, options: { toolCallId: string; messages: unknown[] }) => Promise<unknown>)

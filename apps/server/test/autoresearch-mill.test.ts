@@ -45,7 +45,7 @@ function verifiedResult(question: string, n: number): RunResearchResult {
     createdAt: new Date().toISOString(),
     finishedAt: new Date().toISOString(),
   };
-  return { ticket, deliveryText: ticket.deliveryText!, sessions: [] };
+  return { ticket, deliveryText: ticket.deliveryText! };
 }
 
 function rejectedResult(question: string, n: number): RunResearchResult {
@@ -71,7 +71,7 @@ function rejectedResult(question: string, n: number): RunResearchResult {
     createdAt: new Date().toISOString(),
     finishedAt: new Date().toISOString(),
   };
-  return { ticket, deliveryText: ticket.deliveryText!, sessions: [] };
+  return { ticket, deliveryText: ticket.deliveryText! };
 }
 
 test("ResearchMill：产量门达标才 completed", async () => {

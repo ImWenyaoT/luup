@@ -62,14 +62,7 @@ test("POST /api/autoresearch/chat 推流 reasoning 进度帧并落库 Ticket；�
     store,
     runtime: "deterministic",
     autoresearch: {
-      resolveModel: () => model,
-      createEngine: ({ model: m, webFetcher, emit, repos }) =>
-        createResearchRuntime({
-          model: m,
-          webFetcher: webFetcher ?? (async () => new Response("", { status: 200 })),
-          emit,
-          repos,
-        }),
+      createEngine: (options) => createResearchRuntime({ ...options, runtime: "live", model }),
       webFetcher: async () => new Response("", { status: 200 }),
     },
   });

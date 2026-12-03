@@ -5,7 +5,7 @@ import { createWebTools, validatePublicHttpUrl } from "../src/autoresearch/tools
 import type { AutoresearchRuntime } from "../src/autoresearch/types.ts";
 
 function makeRuntime(): AutoresearchRuntime {
-  return { evidence: [], critiques: [], webFetches: [] };
+  return { evidence: [] };
 }
 
 test("validatePublicHttpUrl 放行公网 HTTP(S) 并拦截内网与非法协议", () => {

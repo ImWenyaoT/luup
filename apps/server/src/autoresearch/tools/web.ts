@@ -82,6 +82,7 @@ function nextEvidenceId(runtime: AutoresearchRuntime): string {
 
 /** 零外部 CLI 依赖的内置网页抓取与证据冻结工具。 */
 export function createWebTools(runtime: AutoresearchRuntime, fetcher: WebFetcher = defaultWebFetcher) {
+  let fetchAttempts = 0;
   const fetchedPages = new Set<string>();
   return {
     web_fetch: tool({
@@ -90,14 +91,14 @@ export function createWebTools(runtime: AutoresearchRuntime, fetcher: WebFetcher
         url: z.string().url(),
       }),
       execute: async ({ url }, { abortSignal }) => {
-        if (runtime.webFetches.length >= MAX_WEB_FETCHES) {
+        if (fetchAttempts >= MAX_WEB_FETCHES) {
           return { ok: false, error: `web fetch budget exceeded (${MAX_WEB_FETCHES})` };
         }
         const check = validatePublicHttpUrl(url);
         if (!check.ok) {
           return { ok: false, error: check.error };
         }
-        runtime.webFetches.push(check.url.toString());
+        fetchAttempts++;
 
         const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
         const signal = abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout;

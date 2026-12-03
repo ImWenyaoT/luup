@@ -1,46 +1,17 @@
-import type { AutoresearchGate, AutoresearchRuntime } from "./types.ts";
+import type { ResearchTicket } from "./domain.ts";
+import type { AutoresearchGate } from "./types.ts";
 
 /** 森林硬闸：无证据或 critique 否决则 fail-closed。 */
-export function evaluateAutoresearchGate(runtime: AutoresearchRuntime): AutoresearchGate {
-  const critique = runtime.critiques.at(-1) ?? null;
-  if (runtime.evidence.length === 0) {
-    return {
-      ok: false,
-      reason: "no_evidence",
-      critique,
-      evidenceCount: 0,
-    };
-  }
-  if (!critique) {
-    return {
-      ok: false,
-      reason: "missing_critique",
-      critique: null,
-      evidenceCount: runtime.evidence.length,
-    };
-  }
-  if (critique.verdict === "contradicts") {
-    return {
-      ok: false,
-      reason: "critique_contradicts",
-      critique,
-      evidenceCount: runtime.evidence.length,
-    };
-  }
-  if (critique.verdict === "insufficient") {
-    return {
-      ok: false,
-      reason: "critique_insufficient",
-      critique,
-      evidenceCount: runtime.evidence.length,
-    };
-  }
-  return {
-    ok: true,
-    reason: "verified",
-    critique,
-    evidenceCount: runtime.evidence.length,
-  };
+export function evaluateAutoresearchGate({
+  evidence,
+  critiques,
+}: Pick<ResearchTicket, "evidence" | "critiques">): AutoresearchGate {
+  const critique = critiques.at(-1) ?? null;
+  let reason = "verified";
+  if (!evidence.length) reason = "no_evidence";
+  else if (!critique) reason = "missing_critique";
+  else if (critique.verdict !== "supports") reason = `critique_${critique.verdict}`;
+  return { ok: reason === "verified", reason, critique, evidenceCount: evidence.length };
 }
 
 /** 宿主拥有的交付文本：gate 不过则不交出 coordinator draft。 */

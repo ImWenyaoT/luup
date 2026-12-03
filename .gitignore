@@ -12,6 +12,9 @@
 node_modules/
 .pnpm-store/
 .turbo/
+/apps/server/.eve/
+/apps/server/.output/
+/apps/server/.workflow-data/
 .next/
 out/
 dist/

@@ -10,7 +10,6 @@ import { dirname, join } from "node:path";
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import type { LanguageModel } from "ai";
 
 import { StageError } from "../agent/failures.ts";
 import { createSiwcFetch, resolveSiwcAccessToken, siwcStatus } from "./siwc.ts";
@@ -219,7 +218,7 @@ export function providerConfigStatus(): {
 }
 
 /** 构造 AI SDK LanguageModel。缺凭据抛 `missing_credential`。 */
-export function createLanguageModel(options?: { modelId?: string }): LanguageModel {
+export function createLanguageModel(options?: { modelId?: string }) {
   ensureLoaded();
   const provider = envProvider();
   const credential = resolveCredential(provider);

@@ -6,7 +6,6 @@ import type { ResearchTicket } from "../domain.ts";
 import type { ResearchRepositories } from "../engine/ports.ts";
 import type { MillSnapshot, PaperDraft } from "../mill/types.ts";
 import type { SessionRecord } from "../session/events.ts";
-import { SessionLog } from "../session/log.ts";
 
 export type TicketSummary = {
   id: string;
@@ -120,14 +119,6 @@ export class AutoresearchStore implements ResearchRepositories {
       );
   }
 
-  getTicket(id: string): ResearchTicket | null {
-    const row = this.#db.prepare("SELECT payload_json FROM tickets WHERE id = ?").get(id) as
-      | { payload_json: string }
-      | undefined;
-    if (!row) return null;
-    return JSON.parse(row.payload_json) as ResearchTicket;
-  }
-
   listTickets(limit = 50): TicketSummary[] {
     const rows = this.#db
       .prepare(
@@ -149,36 +140,13 @@ export class AutoresearchStore implements ResearchRepositories {
     }));
   }
 
-  saveSession(session: SessionLog): void {
-    const snap = session.snapshot();
+  saveSession(session: SessionRecord): void {
     this.#db
       .prepare(
         `INSERT OR REPLACE INTO sessions (id, role, parent_session_id, events_json, created_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(snap.id, snap.role, snap.parentSessionId, JSON.stringify(snap.events), snap.createdAt);
-  }
-
-  getSession(id: string): SessionLog | null {
-    const row = this.#db
-      .prepare("SELECT id, role, parent_session_id, events_json, created_at FROM sessions WHERE id = ?")
-      .get(id) as
-      | {
-          id: string;
-          role: SessionRecord["role"];
-          parent_session_id: string | null;
-          events_json: string;
-          created_at: string;
-        }
-      | undefined;
-    if (!row) return null;
-    return SessionLog.fromRecord({
-      id: row.id,
-      role: row.role,
-      parentSessionId: row.parent_session_id,
-      events: JSON.parse(row.events_json) as SessionRecord["events"],
-      createdAt: row.created_at,
-    });
+      .run(session.id, session.role, session.parentSessionId, JSON.stringify(session.events), session.createdAt);
   }
 
   savePaper(paper: PaperDraft): void {

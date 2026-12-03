@@ -27,7 +27,5 @@ export type AutoresearchGate = {
 
 export type AutoresearchRuntime = {
   evidence: EvidenceHit[];
-  critiques: CritiqueResult[];
-  webFetches: string[];
   evidencePrefix?: string;
 };

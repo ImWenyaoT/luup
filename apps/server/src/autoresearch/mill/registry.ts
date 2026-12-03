@@ -1,18 +1,10 @@
-import { MockLanguageModelV4 } from "ai/test";
-
-import { createLanguageModel, providerConfigStatus } from "../../seams/providers.ts";
-import { createDeterministicWorkerExecutor } from "../executor/deterministic.ts";
+import { providerConfigStatus } from "../../seams/providers.ts";
 import { createResearchRuntime } from "../runtime.ts";
 import type { AutoresearchStore } from "../store/sqlite.ts";
 import type { WebFetcher } from "../tools/web.ts";
 import { ResearchMill } from "./mill.ts";
 import { createFsPaperStore, type PaperStore } from "./paper-store.ts";
 import type { MillSnapshot, PaperDraft, StartMillInput } from "./types.ts";
-
-const DET_USAGE = {
-  inputTokens: { total: 0, noCache: 0, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 0, text: 0, reasoning: undefined },
-};
 
 export type MillRegistryDeps = {
   createMill?: () => ResearchMill;
@@ -64,20 +56,9 @@ export class MillRegistry {
       this.#deps.createMill?.() ??
       new ResearchMill({
         engine: createResearchRuntime({
-          model:
-            runtime === "deterministic"
-              ? new MockLanguageModelV4({
-                  doGenerate: {
-                    content: [{ type: "text", text: "[deterministic stub]" }],
-                    finishReason: { unified: "stop", raw: undefined },
-                    usage: DET_USAGE,
-                    warnings: [],
-                  },
-                })
-              : createLanguageModel(),
+          runtime,
           webFetcher: this.#deps.webFetcher,
           repos: dbStore,
-          executor: runtime === "deterministic" ? createDeterministicWorkerExecutor() : undefined,
         }),
         tickDelayMs: Number(process.env.LUUP_MILL_TICK_MS ?? 0) || 0,
         paperStore: composePaperStore(basePaperStore, dbStore),

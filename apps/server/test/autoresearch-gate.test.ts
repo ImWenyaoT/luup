@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 
 import { evaluateAutoresearchGate, formatGateDelivery } from "../src/autoresearch/gate.ts";
-import type { AutoresearchRuntime } from "../src/autoresearch/types.ts";
+import type { ResearchTicket } from "../src/autoresearch/domain.ts";
 
-function runtime(partial: Partial<AutoresearchRuntime> = {}): AutoresearchRuntime {
-  return { evidence: [], critiques: [], webFetches: [], ...partial };
+type GateInput = Pick<ResearchTicket, "evidence" | "critiques">;
+function runtime(partial: Partial<GateInput> = {}): GateInput {
+  return { evidence: [], critiques: [], ...partial };
 }
 
 test("无证据 fail-closed", () => {
