@@ -1,9 +1,10 @@
-import type { LanguageModel } from "ai";
+import type { LanguageModel, ToolSet } from "ai";
 
+import type { McpToolSession } from "../../seams/mcp.ts";
 import type { Assignment, ResearchTicket, WorkerReport } from "../domain.ts";
-import type { AutoresearchGate } from "../types.ts";
-import type { BrowserRunner } from "../tools/browser.ts";
 import type { SessionLog } from "../session/log.ts";
+import type { WebFetcher } from "../tools/web.ts";
+import type { AutoresearchGate, AutoresearchRuntime } from "../types.ts";
 
 export type Assessor = {
   assess(ticket: ResearchTicket): AutoresearchGate;
@@ -14,7 +15,8 @@ export type ExecutorLaunchInput = {
   assignment: Assignment;
   session: SessionLog;
   model: LanguageModel;
-  browserRunner?: BrowserRunner;
+  webFetcher?: WebFetcher;
+  bindMcpTools?: (runtime: AutoresearchRuntime) => ToolSet;
   abortSignal?: AbortSignal;
 };
 
@@ -32,11 +34,13 @@ export type ResearchRepositories = {
 export type EngineEmit = (event: { type: string; ticketId: string; detail?: Record<string, unknown> }) => void;
 
 export type EnginePorts = {
+  retrievalRoles?: readonly ("literature" | "web")[];
   assessor: Assessor;
   executor: WorkerExecutor;
   repos: ResearchRepositories;
   model: LanguageModel;
-  browserRunner?: BrowserRunner;
+  webFetcher?: WebFetcher;
+  openMcpSession?: () => Promise<McpToolSession>;
   emit?: EngineEmit;
   clock?: () => Date;
 };

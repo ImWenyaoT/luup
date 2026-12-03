@@ -1,5 +1,5 @@
 import { newId, nowIso } from "../domain.ts";
-import type { ResearchEngine, RunResearchResult } from "../runtime.ts";
+import type { ResearchEngine, RunResearchResult } from "../engine/engine.ts";
 import { extractFollowUps, mintPaperDraft } from "./paper.ts";
 import type { PaperStore } from "./paper-store.ts";
 import type {
@@ -25,6 +25,10 @@ export type ResearchMillOptions = {
   /** verified Paper 落盘；缺省不落盘（纯内存）。 */
   paperStore?: PaperStore;
 };
+
+function normalizeQuestionKey(question: string): string {
+  return question.trim().toLowerCase().replace(/\s+/g, " ");
+}
 
 /**
  * ResearchMill：连续开 Ticket → 铸 Paper → 产量门。
@@ -66,10 +70,15 @@ export class ResearchMill {
     if (input.maxTickets < 1) throw new Error("invalid_max_tickets");
 
     const at = nowIso(this.#clock);
-    const agenda: ResearchAgenda = {
-      topic,
-      items: seeds.map((question) => makeAgendaItem(question, "seed", at)),
-    };
+    const seen = new Set<string>();
+    const items: AgendaItem[] = [];
+    for (const question of seeds) {
+      const key = normalizeQuestionKey(question);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(makeAgendaItem(question, "seed", at));
+    }
+    const agenda: ResearchAgenda = { topic, items };
     this.#abort = new AbortController();
     this.#snapshot = {
       id: newId("mill"),
@@ -84,6 +93,7 @@ export class ResearchMill {
       },
       maxTickets: input.maxTickets,
       ticketsStarted: 0,
+      currentActivity: "Initializing campaign…",
       createdAt: at,
       updatedAt: at,
       finishedAt: null,
@@ -131,14 +141,13 @@ export class ResearchMill {
         }
         const next = this.#takeNextAgendaItem();
         if (!next) {
-          // 议程空且未达产量 → 用 topic 再开一问（永动机保底），计入 follow_up
-          const refill = `Continue research on: ${this.#snapshot.agenda.topic}. Propose the next concrete experiment or claim to verify.`;
-          this.#snapshot.agenda.items.push(makeAgendaItem(refill, "follow_up", nowIso(this.#clock)));
-          this.#touch();
+          const refill = `Continue research on: ${this.#snapshot.agenda.topic}. Propose the next concrete experiment or claim to verify (ticket ${this.#snapshot.ticketsStarted + 1}).`;
+          this.#enqueueAgenda(refill, "follow_up");
           continue;
         }
 
         this.#snapshot.ticketsStarted += 1;
+        this.#snapshot.currentActivity = `Ticket ${this.#snapshot.ticketsStarted}/${this.#snapshot.maxTickets}: ${next.question.slice(0, 80)}`;
         this.#touch();
         let result: RunResearchResult;
         try {
@@ -168,18 +177,13 @@ export class ResearchMill {
           this.#snapshot.papers.push(paper);
           this.#snapshot.quantity.papersProduced = this.#snapshot.papers.length;
           this.#snapshot.quantity.ok = this.#snapshot.quantity.papersProduced >= this.#snapshot.quantity.targetPapers;
-          for (const follow of extractFollowUps(result.deliveryText)) {
-            this.#snapshot.agenda.items.push(makeAgendaItem(follow, "follow_up", nowIso(this.#clock)));
+          const followUps = extractFollowUps(result.deliveryText);
+          let added = 0;
+          for (const follow of followUps) {
+            if (this.#enqueueAgenda(follow, "follow_up")) added += 1;
           }
-          // 保底：每篇 verified 至少再塞一条续研，避免议程枯竭
-          if (extractFollowUps(result.deliveryText).length === 0) {
-            this.#snapshot.agenda.items.push(
-              makeAgendaItem(
-                `What is the strongest next experiment after: ${result.ticket.question}`,
-                "follow_up",
-                nowIso(this.#clock),
-              ),
-            );
+          if (added === 0) {
+            this.#enqueueAgenda(`What is the strongest next experiment after: ${result.ticket.question}`, "follow_up");
           }
         }
 
@@ -216,6 +220,17 @@ export class ResearchMill {
     }
   }
 
+  #enqueueAgenda(question: string, source: AgendaItem["source"]): boolean {
+    const key = normalizeQuestionKey(question);
+    if (!key) return false;
+    if (this.#snapshot.agenda.items.some((item) => normalizeQuestionKey(item.question) === key)) {
+      return false;
+    }
+    this.#snapshot.agenda.items.push(makeAgendaItem(question.trim(), source, nowIso(this.#clock)));
+    this.#touch();
+    return true;
+  }
+
   #takeNextAgendaItem(): AgendaItem | null {
     const item = this.#snapshot.agenda.items.find((i) => i.consumedAt === null);
     if (!item) return null;
@@ -231,10 +246,10 @@ export class ResearchMill {
 
   #finish(status: Exclude<MillStatus, "idle" | "running">): void {
     this.#snapshot.status = status;
+    this.#snapshot.currentActivity = null;
     this.#snapshot.finishedAt = nowIso(this.#clock);
     this.#snapshot.quantity.ok = this.#snapshot.quantity.papersProduced >= this.#snapshot.quantity.targetPapers;
     if (status === "completed" && !this.#snapshot.quantity.ok) {
-      // 不变量：completed 必须过产量门
       this.#snapshot.status = "exhausted";
     }
     this.#touch();
@@ -271,6 +286,7 @@ function emptySnapshot(clock: () => Date): MillSnapshot {
     quantity: { targetPapers: 0, papersProduced: 0, ok: false },
     maxTickets: 0,
     ticketsStarted: 0,
+    currentActivity: null,
     createdAt: at,
     updatedAt: at,
     finishedAt: null,

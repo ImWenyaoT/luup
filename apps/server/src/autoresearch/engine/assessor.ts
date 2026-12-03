@@ -10,7 +10,7 @@ export function createForestAssessor(): Assessor {
       const runtime: AutoresearchRuntime = {
         evidence: ticket.evidence,
         critiques: ticket.critiques,
-        browserCommands: [],
+        webFetches: [],
       };
       return evaluateAutoresearchGate(runtime);
     },

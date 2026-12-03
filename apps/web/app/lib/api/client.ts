@@ -35,6 +35,7 @@ export interface ApiClient {
   get<T>(path: string, init?: RequestInit): Promise<T>;
   post<T>(path: string, body: unknown, init?: RequestInit): Promise<T>;
   put<T>(path: string, body: unknown, init?: RequestInit): Promise<T>;
+  del<T>(path: string, init?: RequestInit): Promise<T>;
 }
 
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 10_000;
@@ -103,6 +104,12 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         method: "PUT",
         headers,
         body: JSON.stringify(body),
+      });
+    },
+    del<T>(path: string, init: RequestInit = {}): Promise<T> {
+      return request<T>(path, {
+        ...init,
+        method: "DELETE",
       });
     },
   };

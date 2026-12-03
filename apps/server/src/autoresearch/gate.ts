@@ -1,4 +1,4 @@
-import type { AutoresearchGate, AutoresearchRuntime, CritiqueResult, CritiqueVerdict } from "./types.ts";
+import type { AutoresearchGate, AutoresearchRuntime } from "./types.ts";
 
 /** 森林硬闸：无证据或 critique 否决则 fail-closed。 */
 export function evaluateAutoresearchGate(runtime: AutoresearchRuntime): AutoresearchGate {
@@ -40,31 +40,6 @@ export function evaluateAutoresearchGate(runtime: AutoresearchRuntime): Autorese
     reason: "verified",
     critique,
     evidenceCount: runtime.evidence.length,
-  };
-}
-
-const VERDICT_LINE = /^\s*verdict\s*:\s*(supports|contradicts|insufficient)\b/im;
-
-/** 只认显式 `verdict:` 行；rationale 正文不参与判定（避免「does not support」误判）。 */
-export function parseCritiqueText(text: string): CritiqueResult {
-  const match = text.match(VERDICT_LINE);
-  const verdict = (match?.[1]?.toLowerCase() as CritiqueVerdict | undefined) ?? "insufficient";
-  const gaps: string[] = [];
-  for (const line of text.split(/\n+/)) {
-    const trimmed = line.trim();
-    if (/^[-*•]\s+/.test(trimmed) || /^gaps?\s*:/i.test(trimmed)) {
-      gaps.push(
-        trimmed
-          .replace(/^[-*•]\s+/, "")
-          .replace(/^gaps?\s*:\s*/i, "")
-          .slice(0, 240),
-      );
-    }
-  }
-  return {
-    verdict,
-    rationale: text.slice(0, 4000),
-    gaps: gaps.slice(0, 12),
   };
 }
 

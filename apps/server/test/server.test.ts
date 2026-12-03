@@ -1,458 +1,264 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, onTestFinished, test } from "vitest";
 
-import { createDeterministicRuntime, createDeterministicVerifier } from "../src/executor-deterministic.ts";
-import { Harness } from "../src/harness.ts";
-import { createApp, runtimeMode, timingSafeTokenCompare, type LuupServer } from "../src/server.ts";
-import { SqliteStore } from "../src/store/store.ts";
+import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
+import { clearProviderOverride, configureProviderStore } from "../src/seams/providers.ts";
+import { createApp } from "../src/server.ts";
 
-async function listen(): Promise<{ base: string; server: LuupServer; store: SqliteStore }> {
-  const store = new SqliteStore(":memory:");
-  const runtime = createDeterministicRuntime(store);
-  const harness = new Harness(store, runtime.execute, {
-    createLedger: runtime.createLedger,
-    // 与 createDefaultApp 的确定性模式同形：引用验收也不打网络。
-    verifyReferences: createDeterministicVerifier(),
+const cleanups: Array<() => Promise<void> | void> = [];
+let savedToken: string | undefined;
+let savedOpenai: string | undefined;
+
+beforeEach(() => {
+  savedToken = process.env.LUUP_API_TOKEN;
+  savedOpenai = process.env.OPENAI_API_KEY;
+  delete process.env.LUUP_API_TOKEN;
+  delete process.env.OPENAI_API_KEY;
+  configureProviderStore({ path: null });
+  clearProviderOverride();
+});
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+  configureProviderStore({ path: null });
+  clearProviderOverride();
+  if (savedToken === undefined) delete process.env.LUUP_API_TOKEN;
+  else process.env.LUUP_API_TOKEN = savedToken;
+  if (savedOpenai === undefined) delete process.env.OPENAI_API_KEY;
+  else process.env.OPENAI_API_KEY = savedOpenai;
+});
+
+test("本机 loopback live 模式免 token 可读写 /api/config 且持久化跨重启恢复", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "luup-srv-persist-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "provider-config.json");
+  configureProviderStore({ path: configPath });
+
+  const store1 = new AutoresearchStore(":memory:");
+  const server1 = createApp({ store: store1, runtime: "live", hostname: "127.0.0.1" });
+  await server1.ready;
+
+  // live 缺模型凭据时 readyz 返回 503
+  const r1 = await fetch(`${server1.url.origin}/readyz`);
+  assert.equal(r1.status, 503);
+
+  const putRes = await fetch(`${server1.url.origin}/api/config`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      provider: "deepseek",
+      model_id: "deepseek-v4-flash",
+      api_key: "sk-local-secret-123",
+      api_surface: "responses",
+    }),
   });
-  const server = createApp({ store, harness, runtime: "deterministic" });
+  assert.equal(putRes.status, 200);
+  const putBody = (await putRes.json()) as Record<string, unknown>;
+  assert.equal(putBody.provider, "deepseek");
+  assert.equal(putBody.provider_credential, "override");
+  assert.equal(JSON.stringify(putBody).includes("sk-local-secret-123"), false);
+
+  const r2 = await fetch(`${server1.url.origin}/api/readyz`);
+  assert.equal(r2.status, 200);
+
+  await server1.stop(true);
+  store1.close();
+
+  // 模拟进程重启：清空内存态，只保留磁盘文件
+  configureProviderStore({ path: configPath });
+  const store2 = new AutoresearchStore(":memory:");
+  const server2 = createApp({ store: store2, runtime: "live", hostname: "127.0.0.1" });
+  await server2.ready;
+  onTestFinished(async () => {
+    await server2.stop(true);
+    store2.close();
+  });
+
+  const getRes = await fetch(`${server2.url.origin}/api/config`);
+  assert.equal(getRes.status, 200);
+  const getBody = (await getRes.json()) as Record<string, unknown>;
+  assert.equal(getBody.provider, "deepseek");
+  assert.equal(getBody.provider_credential, "override");
+  assert.equal(getBody.provider_model_id, "deepseek-v4-flash");
+});
+
+test("配置 LUUP_API_TOKEN 或非 loopback live 时强制鉴权（fail-closed）", async () => {
+  process.env.LUUP_API_TOKEN = "top-secret-token";
+  const store = new AutoresearchStore(":memory:");
+  const server = createApp({ store, runtime: "live", hostname: "127.0.0.1" });
   await server.ready;
-  return { base: server.url.origin, server, store };
-}
-
-async function close(server: LuupServer, store: SqliteStore): Promise<void> {
-  await server.stop(true);
-  store.close();
-}
-
-/** 等 Run 走到终态。确定性运行时不打网络，几十毫秒就完。 */
-async function settle(base: string, runId: string): Promise<any> {
-  for (let tick = 0; tick < 200; tick += 1) {
-    const snapshot = await (await fetch(`${base}/api/runs/${runId}`)).json();
-    if (["completed", "review_rejected", "failed"].includes(snapshot.status)) return snapshot;
-    await new Promise((done) => setTimeout(done, 25));
-  }
-  throw new Error("run did not settle");
-}
-
-test("creates a run and drives it to completed", async () => {
-  const { base, server, store } = await listen();
-  const created = await fetch(`${base}/api/runs`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ question: "冻结证据能降低无来源引用吗？" }),
-  });
-  assert.equal(created.status, 202);
-  const snapshot = await created.json();
-  assert.equal(snapshot.status, "running");
-
-  const settled = await settle(base, snapshot.id);
-  assert.equal(settled.status, "completed");
-  assert.deepEqual(
-    settled.artifacts.map((a: any) => a.type),
-    ["research", "hypothesis", "evidence-review", "research-plan", "review"],
-  );
-  // 快照里不带 Artifact 正文，也不带任何内部字段
-  assert.ok(!JSON.stringify(settled).includes("content_json"));
-  assert.equal(settled.attempts.length, 5);
-
-  const artifact = await (await fetch(`${base}/api/artifacts/${settled.final_artifact_id}`)).json();
-  assert.equal(artifact.type, "research-plan");
-  assert.equal(artifact.content.results.status, "pending_verification");
-  assert.equal(artifact.content.results.validation_basis, "formula_derivation");
-  assert.match(artifact.content.results.feasibility_argument, /r_gate < r_base/);
-  // Artifact 详情也必须走运行时白名单，不能把内部追溯字段直接交给浏览器。
-  const serializedArtifact = JSON.stringify(artifact);
-  assert.ok(!serializedArtifact.includes("input_artifact_ids"));
-  assert.ok(!serializedArtifact.includes("verification_evidence_ids"));
-
-  const markdownResponse = await fetch(`${base}/api/artifacts/${settled.final_artifact_id}/markdown`);
-  assert.equal(markdownResponse.status, 200);
-  assert.equal(markdownResponse.headers.get("content-type"), "text/markdown; charset=utf-8");
-  const markdown = await markdownResponse.text();
-  for (const value of [
-    "测量科研 Agent 的无来源引用率。",
-    "冻结证据使引用可靠性可被检验。",
-    "先冻结证据，再逐条核验引用是否落在冻结集合内。",
-    "preregistered question set",
-    "Frozen Research Artifacts",
-    "降低无来源引用率并保持任务完成率。",
-    "可审计证据门对科研 Agent 引用可靠性的影响",
-    "本研究通过配对对照实验检验冻结证据 ID 对无来源引用率的影响。",
-    "固定问题集与模型，做配对盲评。",
-    "同一问题集下对比三组，报告置信区间。",
-    "无来源引用率",
-    "逐题比例差值预期低于基线组，并报告区间。",
-    "Validation basis: formula_derivation",
-    "Feasibility argument:",
-    "r_gate < r_base",
-  ]) {
-    assert.ok(markdown.includes(value), `Markdown 缺少字段值：${value}`);
-  }
-
-  const researchId = settled.artifacts.find((item: any) => item.type === "research")!.id;
-  assert.equal((await fetch(`${base}/api/artifacts/${researchId}/markdown`)).status, 404);
-  assert.equal((await fetch(`${base}/api/artifacts/unknown/markdown`)).status, 404);
-  await close(server, store);
-});
-
-test("keeps the legacy health probe alongside the API path", async () => {
-  const { base, server, store } = await listen();
-  for (const path of ["/health", "/api/health"]) {
-    const response = await fetch(`${base}${path}`);
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { status: "ok" });
-  }
-  await close(server, store);
-});
-
-test("separates liveness from deterministic readiness", async () => {
-  const previousRuntime = process.env.LUUP_RUNTIME;
-  process.env.LUUP_RUNTIME = "deterministic";
-  const { base, server, store } = await listen();
-  try {
-    const liveness = await fetch(`${base}/health`);
-    assert.equal(liveness.status, 200);
-    assert.deepEqual(await liveness.json(), { status: "ok" });
-
-    const readiness = await fetch(`${base}/readyz`);
-    assert.equal(readiness.status, 200);
-    assert.deepEqual(await readiness.json(), {
-      status: "ready",
-      checks: { database: "ok", model: "configured", auth: "configured" },
-    });
-
-    const apiReadiness = await fetch(`${base}/api/readyz`);
-    assert.equal(apiReadiness.status, 200);
-  } finally {
-    await close(server, store);
-    if (previousRuntime === undefined) delete process.env.LUUP_RUNTIME;
-    else process.env.LUUP_RUNTIME = previousRuntime;
-  }
-});
-
-test("runs at most two distinct Runs at once", async () => {
-  const store = new SqliteStore(":memory:");
-  const releases: Array<() => void> = [];
-  let active = 0;
-  let maximum = 0;
-  const harness = {
-    createRun: (question: string) => store.createRun(question),
-    execute: async (runId: string) => {
-      active += 1;
-      maximum = Math.max(maximum, active);
-      await new Promise<void>((resolve) => releases.push(resolve));
-      active -= 1;
-      store.finishRun(runId, "failed", { errorCode: "test_done" });
-    },
-  } as unknown as Harness;
-  const server = createApp({ store, harness, runtime: "deterministic" });
-  await server.ready;
-  const base = server.url.origin;
-
-  await Promise.all(
-    ["one", "two", "three"].map((question) =>
-      fetch(`${base}/api/runs`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ question }),
-      }),
-    ),
-  );
-  assert.equal(active, 2);
-  assert.equal(maximum, 2);
-  releases.splice(0).forEach((release) => release());
-  await new Promise((done) => setTimeout(done, 10));
-  assert.equal(maximum, 2);
-  releases.splice(0).forEach((release) => release());
-  await new Promise((done) => setTimeout(done, 10));
-  await close(server, store);
-});
-
-test("reports an unexpected background failure and settles a still-running Run", async () => {
-  const store = new SqliteStore(":memory:");
-  const errors: Array<[string, unknown]> = [];
-  const harness = {
-    createRun: (question: string) => store.createRun(question),
-    execute: async () => {
-      throw new Error("executor exploded");
-    },
-  } as unknown as Harness;
-  const server = createApp({
-    store,
-    harness,
-    runtime: "deterministic",
-    reportError: (message, error) => errors.push([message, error]),
-  });
-  await server.ready;
-  const base = server.url.origin;
-  const created = await (
-    await fetch(`${base}/api/runs`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question: "q" }),
-    })
-  ).json();
-
-  const settled = await settle(base, created.id);
-  assert.equal(settled.status, "failed");
-  assert.equal(settled.error_code, "runtime_error");
-  assert.equal(errors[0]?.[0], "background run failed");
-  assert.match(String(errors[0]?.[1]), /executor exploded/);
-  await close(server, store);
-});
-
-test("rejects an empty question and unknown ids", async () => {
-  const { base, server, store } = await listen();
-  const simpleWrite = await fetch(`${base}/api/runs`, {
-    method: "POST",
-    headers: { "content-type": "text/plain" },
-    body: JSON.stringify({ question: "不应启动付费 Run" }),
-  });
-  assert.equal(simpleWrite.status, 415);
-  assert.deepEqual(await simpleWrite.json(), { detail: "Content-Type 必须是 application/json。" });
-  const bad = await fetch(`${base}/api/runs`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ question: "   " }),
-  });
-  assert.equal(bad.status, 422);
-  const tooLong = await fetch(`${base}/api/runs`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ question: "问".repeat(4_001) }),
-  });
-  assert.equal(tooLong.status, 422);
-  assert.deepEqual(await tooLong.json(), { detail: "question 不能超过 4000 个字符。" });
-  const malformed = await fetch(`${base}/api/runs`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: "{",
-  });
-  assert.equal(malformed.status, 400);
-  assert.deepEqual(await malformed.json(), { detail: "请求体必须是合法 JSON。" });
-  const nullBody = await fetch(`${base}/api/runs`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: "null",
-  });
-  assert.equal(nullBody.status, 400);
-  assert.deepEqual(await nullBody.json(), { detail: "请求体必须是 JSON 对象。" });
-  assert.equal((await fetch(`${base}/api/runs/deadbeef`)).status, 404);
-  assert.equal((await fetch(`${base}/api/artifacts/deadbeef`)).status, 404);
-  assert.equal((await fetch(`${base}/api/runs/deadbeef/events`)).status, 404);
-  await close(server, store);
-});
-
-test("authenticated researcher feedback is queued once and invalid requests fail closed", async () => {
-  const previousToken = process.env.LUUP_API_TOKEN;
-  process.env.LUUP_API_TOKEN = "test-token";
-  const store = new SqliteStore(":memory:");
-  const runId = store.createRun("q");
-  const planner = store.startAttempt(runId, "research-plan");
-  store.publishArtifact(runId, planner, { artifact_type: "research-plan" } as any, [], 0);
-  store.startAttempt(runId, "reviewer");
-  const server = createApp({ store, harness: {} as Harness, runtime: "deterministic" });
-  await server.ready;
-  try {
-    const endpoint = `${server.url.origin}/api/runs/${runId}/feedback`;
-    assert.equal(
-      (
-        await fetch(endpoint, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ feedback_id: "human-1", feedback: "补充回退条件" }),
-        })
-      ).status,
-      401,
-    );
-    const accepted = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer test-token" },
-      body: JSON.stringify({ feedback_id: "human-1", feedback: "补充回退条件" }),
-    });
-    assert.equal(accepted.status, 202);
-    assert.deepEqual(await accepted.json(), { status: "queued", feedback_id: "human-1", round: 1 });
-    const duplicate = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer test-token" },
-      body: JSON.stringify({ feedback_id: "human-1", feedback: "重复" }),
-    });
-    assert.equal(duplicate.status, 409);
-    const missing = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer test-token" },
-      body: JSON.stringify({ feedback_id: "human-2" }),
-    });
-    assert.equal(missing.status, 422);
-    const wrongToken = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer wrong-token" },
-      body: JSON.stringify({ feedback_id: "human-1", feedback: "无效令牌" }),
-    });
-    assert.equal(wrongToken.status, 401);
-  } finally {
+  cleanups.push(async () => {
     await server.stop(true);
     store.close();
-    if (previousToken === undefined) delete process.env.LUUP_API_TOKEN;
-    else process.env.LUUP_API_TOKEN = previousToken;
-  }
-});
-
-test("timingSafeTokenCompare performs constant-time comparison against tokens", () => {
-  assert.equal(timingSafeTokenCompare("Bearer secret-123", "Bearer secret-123"), true);
-  assert.equal(timingSafeTokenCompare("Bearer secret-123", "Bearer secret-456"), false);
-  assert.equal(timingSafeTokenCompare("Bearer short", "Bearer very-long-secret-key-12345"), false);
-  assert.equal(timingSafeTokenCompare("", "Bearer secret"), false);
-  assert.equal(timingSafeTokenCompare("Bearer secret", ""), false);
-});
-
-test("rejects an unknown runtime instead of silently selecting paid live mode", () => {
-  assert.equal(runtimeMode(undefined), "live");
-  assert.equal(runtimeMode("deterministic"), "deterministic");
-  assert.throws(() => runtimeMode("determinstic"), /must be live or deterministic/);
-});
-
-test("unknown API routes stay JSON 404", async () => {
-  const store = new SqliteStore(":memory:");
-  const runtime = createDeterministicRuntime(store);
-  const harness = new Harness(store, runtime.execute, {
-    createLedger: runtime.createLedger,
-    // 与 createDefaultApp 的确定性模式同形：引用验收也不打网络。
-    verifyReferences: createDeterministicVerifier(),
   });
-  const server = createApp({ store, harness, runtime: "deterministic" });
-  await server.ready;
-  const base = server.url.origin;
 
-  const api = await fetch(`${base}/api/typo`);
-  assert.equal(api.status, 404);
-  assert.match(api.headers.get("content-type") ?? "", /^application\/json/);
-  assert.deepEqual(await api.json(), { detail: "Not Found" });
-  assert.equal((await fetch(`${base}/api`)).status, 404);
-  assert.equal((await fetch(`${base}/workspace`)).status, 404);
-  await close(server, store);
+  const denied = await fetch(`${server.url.origin}/api/autoresearch/papers`);
+  assert.equal(denied.status, 401);
+
+  const allowed = await fetch(`${server.url.origin}/api/autoresearch/papers`, {
+    headers: { authorization: "Bearer top-secret-token" },
+  });
+  assert.equal(allowed.status, 200);
+
+  // 非 loopback 且未设置 token 的 live 模式仍拒绝未鉴权写入
+  delete process.env.LUUP_API_TOKEN;
+  const remoteServer = createApp({ store, runtime: "live", hostname: "0.0.0.0" });
+  await remoteServer.ready;
+  const remoteDenied = await remoteServer.fetch(
+    new Request("http://example.test/api/autoresearch/mill", { method: "GET" }),
+  );
+  assert.equal(remoteDenied.status, 401);
+  await remoteServer.stop(true);
 });
 
-test("does not expose internal exception details in a 500 response", async () => {
-  const store = new SqliteStore(":memory:");
-  const harness = {
-    createRun: () => {
-      throw new Error("/private/secret/runs.db");
-    },
-  } as unknown as Harness;
-  const server = createApp({ store, harness, runtime: "deterministic" });
+test("PUT /api/config 校验非法输入并返回准确错误码", async () => {
+  const store = new AutoresearchStore(":memory:");
+  const server = createApp({ store, runtime: "deterministic" });
   await server.ready;
-  const response = await fetch(`${server.url.origin}/api/runs`, {
+  cleanups.push(async () => {
+    await server.stop(true);
+    store.close();
+  });
+
+  const badType = await fetch(`${server.url.origin}/api/config`, {
+    method: "PUT",
+    headers: { "content-type": "text/plain" },
+    body: "{}",
+  });
+  assert.equal(badType.status, 415);
+
+  const badKey = await fetch(`${server.url.origin}/api/config`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ api_key: "OPENAI_API_KEY=sk-oops" }),
+  });
+  assert.equal(badKey.status, 422);
+
+  const badUrl = await fetch(`${server.url.origin}/api/config`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ base_url: "ftp://invalid" }),
+  });
+  assert.equal(badUrl.status, 422);
+
+  const badProvider = await fetch(`${server.url.origin}/api/config`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ provider: "unknown" }),
+  });
+  assert.equal(badProvider.status, 422);
+});
+
+test("Papers 与 Tickets API 支持列表、详情、删除及 Markdown 清理", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "luup-papers-api-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new AutoresearchStore(":memory:");
+  store.savePaper({
+    id: "paper_abc",
+    ticketId: "ticket_1",
+    title: "Saved Draft",
+    abstract: "Abs",
+    bodyMarkdown: "# Saved Draft\n\nContent",
+    evidenceIds: ["lit_0001"],
+    createdAt: "2026-11-26T00:00:00.000Z",
+  });
+  writeFileSync(join(dir, "paper_abc.md"), "# Saved Draft", "utf8");
+
+  const server = createApp({ store, runtime: "deterministic", papersDir: dir });
+  await server.ready;
+  cleanups.push(async () => {
+    await server.stop(true);
+    store.close();
+  });
+
+  const listRes = await fetch(`${server.url.origin}/api/autoresearch/papers`);
+  assert.equal(listRes.status, 200);
+  const listJson = (await listRes.json()) as { papers: Array<{ id: string }> };
+  assert.equal(listJson.papers.length, 1);
+
+  const getRes = await fetch(`${server.url.origin}/api/autoresearch/papers/paper_abc`);
+  assert.equal(getRes.status, 200);
+  const detail = (await getRes.json()) as { bodyMarkdown: string };
+  assert.match(detail.bodyMarkdown, /Saved Draft/);
+
+  const delRes = await fetch(`${server.url.origin}/api/autoresearch/papers/paper_abc`, { method: "DELETE" });
+  assert.equal(delRes.status, 200);
+
+  const afterMissing = await fetch(`${server.url.origin}/api/autoresearch/papers/paper_abc`);
+  assert.equal(afterMissing.status, 404);
+
+  const ticketsRes = await fetch(`${server.url.origin}/api/autoresearch/tickets`);
+  assert.equal(ticketsRes.status, 200);
+
+  // Problem Details (RFC 9457) + SIWC status/logout + Mill error paths
+  const problem404 = await fetch(`${server.url.origin}/api/autoresearch/papers/missing`, {
+    headers: { accept: "application/problem+json" },
+  });
+  assert.equal(problem404.status, 404);
+  assert.match(problem404.headers.get("content-type") ?? "", /problem\+json/);
+
+  const siwcStatusRes = await fetch(`${server.url.origin}/api/auth/siwc/status`);
+  assert.equal(siwcStatusRes.status, 200);
+  const siwcLogoutRes = await fetch(`${server.url.origin}/api/auth/siwc/logout`, { method: "POST" });
+  assert.equal(siwcLogoutRes.status, 200);
+
+  const badMill = await fetch(`${server.url.origin}/api/autoresearch/mill/start`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ question: "q" }),
+    body: JSON.stringify({ topic: "", seedQuestions: [], targetPapers: 1, maxTickets: 1 }),
   });
+  assert.equal(badMill.status, 422);
 
-  assert.equal(response.status, 500);
-  assert.deepEqual(await response.json(), { detail: "服务器内部错误。" });
-  await close(server, store);
+  const stopIdleMill = await fetch(`${server.url.origin}/api/autoresearch/mill/stop`, { method: "POST" });
+  assert.equal(stopIdleMill.status, 200);
 });
 
-test("streams events over SSE and closes at the terminal state", async () => {
-  const { base, server, store } = await listen();
-  const created = await (
-    await fetch(`${base}/api/runs`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question: "q" }),
-    })
-  ).json();
-
-  const response = await fetch(`${base}/api/runs/${created.id}/events`);
-  assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
-  assert.equal(response.headers.get("cache-control"), "no-cache, no-transform");
-  const body = await response.text();
-
-  // 流在 Run 到达终态时自己关掉，所以这里能读到结尾而不是永远挂着
-  assert.match(body, /^id: \d+\nevent: /);
-  assert.match(body, /event: artifact\.published/);
-  assert.match(body, /event: run\.completed/);
-  // sdk.output_rejected 属于隐藏事件；这条 Run 没有失败，顺带确认它没混进来
-  assert.ok(!body.includes("sdk.output_rejected"));
-  await close(server, store);
-});
-
-test("resumes from a cursor and validates it", async () => {
-  const { base, server, store } = await listen();
-  const created = await (
-    await fetch(`${base}/api/runs`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question: "q" }),
-    })
-  ).json();
-  const settled = await settle(base, created.id);
-
-  const tail = await (await fetch(`${base}/api/runs/${created.id}/events?after=${settled.version - 1}`)).text();
-  const frames = tail.split("\n\n").filter((frame) => frame.startsWith("id: "));
-  // 开区间：只拿到最后一帧
-  assert.equal(frames.length, 1);
-  assert.match(frames[0]!, /event: run\.completed/);
-
-  // `parseInt("1e3")` 会得到 1，所以游标必须严格解析
-  assert.equal((await fetch(`${base}/api/runs/${created.id}/events?after=1e3`)).status, 400);
-  // 超过 JS 安全整数的游标无法可靠地对应 SQLite version，必须拒绝而不是舍入后重放错位。
-  assert.equal((await fetch(`${base}/api/runs/${created.id}/events?after=9007199254740992`)).status, 400);
-  await close(server, store);
-});
-
-test("SSE replay 失败时报告诊断并发送可识别的错误帧", async () => {
-  const source = new SqliteStore(":memory:");
-  const runId = source.createRun("q");
-  let failReplay = true;
-  const errors: Array<[string, unknown]> = [];
-  const store = {
-    snapshot: (id: string) => source.snapshot(id),
-    eventsAfter: (id: string, after: number) => {
-      if (failReplay) throw new Error("corrupt event payload");
-      return source.eventsAfter(id, after);
-    },
-  } as unknown as SqliteStore;
-  const harness = {} as Harness;
-  const server = createApp({
-    store,
-    harness,
-    runtime: "deterministic",
-    reportError: (message, error) => errors.push([message, error]),
+test("本机开发服务能切换运行模式，后续聊天使用选中的模式", async () => {
+  const store = new AutoresearchStore(":memory:");
+  const server = createApp({ store, runtime: "deterministic", hostname: "127.0.0.1" });
+  onTestFinished(async () => {
+    await server.stop(true);
+    store.close();
   });
   await server.ready;
-
-  const response = await fetch(`${server.url.origin}/api/runs/${runId}/events`);
-  const body = await response.text();
-
-  assert.equal(response.status, 200);
-  assert.match(body, /event: stream\.error/);
-  assert.match(body, /"code":"stream_error"/);
-  assert.equal(errors[0]?.[0], "SSE stream failed");
-  assert.match(String(errors[0]?.[1]), /corrupt event payload/);
-  failReplay = false;
-  await server.stop(true);
-  source.close();
-});
-
-test("stops the SSE loop when the client disconnects", async () => {
-  const { base, server, store } = await listen();
-  const created = await (
-    await fetch(`${base}/api/runs`, {
+  const setMode = (runtime: string) =>
+    fetch(server.url.origin + "/api/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runtime }),
+    });
+  assert.equal((await setMode("other")).status, 422);
+  assert.equal((await (await setMode("live")).json()).runtime, "live");
+  const chat = () =>
+    fetch(server.url.origin + "/api/chat", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question: "q" }),
-    })
-  ).json();
-  await settle(base, created.id);
+      body: JSON.stringify({ messages: [{ role: "user", parts: [{ type: "text", text: "你好" }] }] }),
+    });
+  assert.equal((await chat()).status, 503);
+  assert.equal((await (await setMode("deterministic")).json()).runtime, "deterministic");
+  assert.match(await (await chat()).text(), /本地预览已收到/);
+});
 
-  // 终态之后再开一条流并立刻掐断。若循环不监听 close，这里会留下一个
-  // 每 100ms 查一次库的死循环，server.stop(true) 就永远无法完成。
-  const controller = new AbortController();
-  const stream = fetch(`${base}/api/runs/${created.id}/events?after=0`, { signal: controller.signal });
-  await new Promise((done) => setTimeout(done, 30));
-  controller.abort();
-  await stream.catch(() => undefined);
-
-  await close(server, store);
+test("文档上传接口只解析一次 multipart，保留物理分页，拒绝同次上传多个文件", async () => {
+  const store = new AutoresearchStore(":memory:");
+  const server = createApp({ store, runtime: "deterministic" });
+  await server.ready;
+  cleanups.push(async () => {
+    await server.stop(true);
+    store.close();
+  });
+  const url = new URL("/api/autoresearch/documents", server.url);
+  const body = new FormData();
+  body.append("file", new File(["方法\f结果"], "笔记.md"));
+  const result = await fetch(url, { method: "POST", body });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { name: "笔记.md", pages: ["方法", "结果"] });
+  body.append("file", new File(["附件"], "附件.txt"));
+  const duplicate = await fetch(url, { method: "POST", body, headers: { accept: "application/problem+json" } });
+  assert.equal(duplicate.status, 422);
+  assert.equal((await duplicate.json()).code, "invalid_document");
 });

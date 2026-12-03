@@ -25,7 +25,7 @@ export function createDeterministicWorkerExecutor(): WorkerExecutor {
         const critique = {
           verdict: "insufficient" as const,
           rationale: `[deterministic] Critic saw drafts (${drafts.length} chars) but runtime forbids live tools/evidence.`,
-          gaps: ["deterministic_runtime", "no_live_evidence"],
+          gaps: [],
         };
         const summary = `verdict=${critique.verdict}\n${critique.rationale}`;
         session.append({ type: "assistant/message", text: summary, at });

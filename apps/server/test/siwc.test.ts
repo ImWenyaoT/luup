@@ -17,7 +17,12 @@ import {
   startSiwcLogin,
   type SiwcSession,
 } from "../src/seams/siwc.ts";
-import { clearProviderOverride, createLanguageModel, providerConfigStatus } from "../src/seams/providers.ts";
+import {
+  clearProviderOverride,
+  configureProviderStore,
+  createLanguageModel,
+  providerConfigStatus,
+} from "../src/seams/providers.ts";
 
 let dir: string;
 let credentialPath: string;
@@ -25,6 +30,7 @@ let hostIdPath: string;
 
 beforeEach(() => {
   resetSiwcRuntimeState();
+  configureProviderStore({ path: null });
   clearProviderOverride();
   delete process.env.OPENAI_API_KEY;
   delete process.env.DEEPSEEK_API_KEY;
@@ -37,6 +43,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetSiwcRuntimeState();
+  configureProviderStore({ path: null });
   clearProviderOverride();
   rmSync(dir, { recursive: true, force: true });
 });

@@ -13,4 +13,53 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Legacy Science-125 工作台仍用 emotion 局部样式；勿再加全局 * 重置，以免压过 Astryx 层。 */
+.luup-message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.luup-ide-editor {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.luup-ide-output {
+  flex-shrink: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.luup-explorer {
+  background: var(--color-background-body);
+}
+
+.research-attachments {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12px;
+}
+.research-attachments button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.research-attachments button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 16em;
+}
+.research-attachments [role="alert"] {
+  flex-basis: 100%;
+}

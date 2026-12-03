@@ -5,8 +5,8 @@ import "./globals.css";
 import { Providers } from "./providers";
 
 export const metadata: Metadata = {
-  title: "Luup Autoresearch",
-  description: "Multi-agent autoresearch harness (AI SDK · forest critique)",
+  title: "Luup",
+  description: "与 Luup 对话",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 
-import { evaluateAutoresearchGate, formatGateDelivery, parseCritiqueText } from "../src/autoresearch/gate.ts";
+import { evaluateAutoresearchGate, formatGateDelivery } from "../src/autoresearch/gate.ts";
 import type { AutoresearchRuntime } from "../src/autoresearch/types.ts";
 
 function runtime(partial: Partial<AutoresearchRuntime> = {}): AutoresearchRuntime {
-  return { evidence: [], critiques: [], browserCommands: [], ...partial };
+  return { evidence: [], critiques: [], webFetches: [], ...partial };
 }
 
 test("无证据 fail-closed", () => {
@@ -74,17 +74,6 @@ test("supports 才 ok", () => {
   );
   assert.equal(gate.ok, true);
   assert.equal(gate.reason, "verified");
-});
-
-test("parseCritiqueText 只认显式 verdict 行，不扫 rationale", () => {
-  assert.equal(parseCritiqueText("Verdict: supports\n- gap a").verdict, "supports");
-  assert.equal(
-    parseCritiqueText("Verdict: insufficient\nThe available evidence does not support the claim.").verdict,
-    "insufficient",
-  );
-  assert.equal(parseCritiqueText("Verdict: supports\nNo contradictions were found.").verdict, "supports");
-  // 无显式行 → fail-closed 默认 insufficient
-  assert.equal(parseCritiqueText("This contradicts the claim").verdict, "insufficient");
 });
 
 test("formatGateDelivery 否决时不交出 draft", () => {

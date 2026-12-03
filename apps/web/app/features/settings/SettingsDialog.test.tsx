@@ -62,7 +62,7 @@ describe("SettingsDialog", () => {
     const client = clientFrom(fetchImpl);
     renderWithProviders(<SettingsDialog open onOpenChange={vi.fn()} />, { client });
 
-    await waitFor(() => expect(screen.getByText(/deterministic/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "本次运行模式" })).toHaveValue("deterministic"));
     await waitFor(() => expect(screen.getByTestId("settings-model-id")).toHaveValue("qwen-test"));
     expect(screen.getByRole("dialog", { name: "系统与模型设置" })).toBeInTheDocument();
     expect(screen.getByTestId("settings-provider")).toHaveValue("openai-compatible");
@@ -179,6 +179,27 @@ describe("SettingsDialog", () => {
     expect(await screen.findByText(/已打开 ChatGPT 登录窗口/)).toBeInTheDocument();
   });
 
+  test("Desktop 模式下读取版本并用 Electron bridge 打开 SIWC 授权链接", async () => {
+    const openExternal = vi.fn(async () => true);
+    window.luupDesktop = {
+      getVersion: vi.fn(async () => "0.1.0"),
+      getEntryUrl: vi.fn(async () => "http://127.0.0.1:5000/autoresearch"),
+      getApiOrigin: vi.fn(async () => "http://127.0.0.1:5000"),
+      openExternal,
+    };
+    const fetchImpl = mockFetch();
+    const client = clientFrom(fetchImpl);
+    try {
+      renderWithProviders(<SettingsDialog open onOpenChange={vi.fn()} />, { client });
+      expect(await screen.findByText("Desktop v0.1.0")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("siwc-sign-in"));
+      await waitFor(() => expect(openExternal).toHaveBeenCalledWith("https://auth.example/siwc"));
+      expect(await screen.findByText(/已打开 ChatGPT 登录窗口/)).toBeInTheDocument();
+    } finally {
+      delete window.luupDesktop;
+    }
+  });
+
   test("已登录时展示状态并可退出", async () => {
     const fetchImpl = mockFetch(mockConfig, {
       signed_in: true,
@@ -254,5 +275,20 @@ describe("SettingsDialog", () => {
     await waitFor(() => expect(screen.getByTestId("siwc-sign-in")).toBeInTheDocument());
     fireEvent.click(screen.getByTestId("siwc-sign-in"));
     expect(await screen.findByRole("alert")).toHaveTextContent("siwc_unavailable");
+  });
+
+  test("可切换到 MCP 工具 Tab 渲染 McpServersSection", async () => {
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (String(url).includes("/api/mcp/servers")) return respond(200, { servers: [] });
+      if (String(url).includes("/api/auth/siwc")) return respond(200, { signed_in: false });
+      return respond(200, mockConfig);
+    });
+    const client = clientFrom(fetchImpl);
+    renderWithProviders(<SettingsDialog open onOpenChange={vi.fn()} />, { client });
+    await waitFor(() => expect(screen.getByTestId("settings-tab-mcp")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("settings-tab-mcp"));
+    expect(await screen.findByTestId("mcp-section")).toBeInTheDocument();
+    expect(await screen.findByText(/尚未配置 MCP Server/)).toBeInTheDocument();
   });
 });
