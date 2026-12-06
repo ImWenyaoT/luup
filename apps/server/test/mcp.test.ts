@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,6 @@ import { tool } from "ai";
 import { afterEach, beforeEach, test } from "vitest";
 import { z } from "zod";
 
-import type { AutoresearchRuntime } from "../src/autoresearch/types.ts";
 import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 import {
   clearMcpServers,
@@ -96,7 +96,7 @@ test("sanitizeToolName 规范化命名、截断 64 字符并去重", () => {
   assert.ok(long.length <= 64);
 });
 
-test("probeMcpServer 与 openEnabledMcpSession：超时/异常降级、冻结 mcp 证据并强制 close", async () => {
+test("probeMcpServer 与 openEnabledMcpSession：超时/异常降级、检索工具来源并强制 close", async () => {
   const s1 = createMcpServer({
     id: "docs_srv",
     name: "Docs MCP",
@@ -145,18 +145,11 @@ test("probeMcpServer 与 openEnabledMcpSession：超时/异常降级、冻结 mc
   assert.equal(session.warnings.length, 1);
   assert.match(session.warnings[0]!, /Broken Stdio/);
 
-  const runtime: AutoresearchRuntime = { evidence: [] };
-  const bound = session.bindTools(runtime);
-  const exec = bound.mcp__docs_srv__search_docs?.execute as
-    | ((input: unknown, options: { toolCallId: string; messages: unknown[] }) => Promise<unknown>)
-    | undefined;
-  assert.ok(exec);
-  await exec!({ q: "neutron star" }, { toolCallId: "tc1", messages: [] });
-  assert.equal(runtime.evidence.length, 1);
-  assert.equal(runtime.evidence[0]?.source, "mcp");
-  assert.equal(runtime.evidence[0]?.evidenceId, "mcp_0001");
-  assert.equal(runtime.evidence[0]?.locator, "mcp:docs_srv/search_docs");
-  assert.match(runtime.evidence[0]?.summary ?? "", /Hit for neutron star/);
+  const source = session.tools.mcp__docs_srv__search_docs;
+  assert.ok(source);
+  assert.equal(source.locator, "mcp:docs_srv/search_docs");
+  assert.equal(source.title, "Docs MCP · search_docs");
+  assert.ok(source.definition.execute);
 
   await session.close();
   assert.equal(closedIds.length, 2);
@@ -214,4 +207,35 @@ test("HTTP /api/mcp/servers CRUD 端点与鉴权", async () => {
   assert.equal(delRes.status, 200);
   const delAgain = await fetch(`${server.url.origin}/api/mcp/servers/local_stdio`, { method: "DELETE" });
   assert.equal(delAgain.status, 404);
+});
+
+test("Eve 看到另一个进程保存的 MCP 启用、修改和删除", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "luup-mcp-shared-"));
+  const path = join(dir, "servers.json");
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  configureMcpStore({ path });
+  assert.equal(listMcpServersPublic().length, 0);
+  const source = new URL("../src/seams/mcp.ts", import.meta.url).href;
+  const runInApi = (change: string) =>
+    execFileSync(
+      process.execPath,
+      ["--input-type=module", "--eval", "import * as api from " + JSON.stringify(source) + "; " + change],
+      { env: { ...process.env, LUUP_MCP_CONFIG_PATH: path } },
+    );
+  runInApi('api.createMcpServer({id:"new",name:"Docs",transport:"http",url:"https://example.org/mcp"});');
+  assert.equal(getMcpServer("new")?.enabled, true);
+  runInApi('api.updateMcpServer("new",{enabled:false});');
+  const session = await openEnabledMcpSession({
+    clientFactory: async () => {
+      throw new Error("unexpected remote contact");
+    },
+  });
+  try {
+    assert.deepEqual(session.loadedServers, []);
+    assert.deepEqual(session.warnings, []);
+  } finally {
+    await session.close();
+  }
+  runInApi('api.deleteMcpServer("new");');
+  assert.equal(getMcpServer("new"), null);
 });

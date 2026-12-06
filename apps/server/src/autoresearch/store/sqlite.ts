@@ -3,9 +3,9 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import type { ResearchTicket } from "../domain.ts";
-import type { ResearchRepositories } from "../engine/ports.ts";
+import type { EvidenceHit } from "../types.ts";
+import type { ResearchDocument } from "../tools/documents.ts";
 import type { MillSnapshot, PaperDraft } from "../mill/types.ts";
-import type { SessionRecord } from "../session/events.ts";
 
 export type TicketSummary = {
   id: string;
@@ -25,7 +25,13 @@ export type PaperSummary = {
 };
 
 /** Autoresearch SQLite 持久化层（Tickets / Sessions / Papers / Mill 战役）。 */
-export class AutoresearchStore implements ResearchRepositories {
+export function openResearchStore(): AutoresearchStore {
+  return new AutoresearchStore(process.env.LUUP_DATABASE || "outputs/runtime/luup.db");
+}
+
+export type RetrievalAgent = "literature" | "web" | "documents";
+
+export class AutoresearchStore {
   readonly #db: DatabaseSync;
   #closed = false;
 
@@ -48,12 +54,25 @@ export class AutoresearchStore implements ResearchRepositories {
         created_at TEXT NOT NULL,
         finished_at TEXT
       );
-      CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        role TEXT NOT NULL,
-        parent_session_id TEXT,
-        events_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
+      CREATE TABLE IF NOT EXISTS research_inputs (
+        ticket_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        call_id TEXT,
+        product INTEGER NOT NULL,
+        documents_json TEXT,
+        UNIQUE(session_id, call_id)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS research_product_session ON research_inputs(session_id) WHERE product = 1;
+      CREATE TABLE IF NOT EXISTS research_evidence (
+        assignment_id TEXT NOT NULL,
+        evidence_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY(assignment_id, evidence_id)
+      );
+      CREATE TABLE IF NOT EXISTS research_web_fetches (
+        assignment_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        PRIMARY KEY(assignment_id, call_id)
       );
       CREATE TABLE IF NOT EXISTS papers (
         id TEXT PRIMARY KEY,
@@ -73,10 +92,9 @@ export class AutoresearchStore implements ResearchRepositories {
         updated_at TEXT NOT NULL
       );
     `);
-    this.#reconcileInterruptedMills();
   }
 
-  #reconcileInterruptedMills(): void {
+  reconcileInterruptedMills(): void {
     const rows = this.#db.prepare("SELECT id, snapshot_json FROM mill_runs WHERE status = 'running'").all() as Array<{
       id: string;
       snapshot_json: string;
@@ -119,6 +137,177 @@ export class AutoresearchStore implements ResearchRepositories {
       );
   }
 
+  #transaction<T>(operation: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #insertResearch(
+    sessionId: string,
+    question: string,
+    callId: string | null,
+    documents: readonly ResearchDocument[],
+  ): ResearchTicket {
+    const ticket: ResearchTicket = {
+      id: "ticket_" + crypto.randomUUID(),
+      mainSessionId: sessionId,
+      question,
+      status: "open",
+      assignments: [],
+      decisions: [],
+      evidence: [],
+      critiques: [],
+      deliveryText: null,
+      createdAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    this.saveTicket(ticket);
+    this.#db
+      .prepare("INSERT INTO research_inputs VALUES (?, ?, ?, ?, ?)")
+      .run(ticket.id, sessionId, callId, Number(callId === null), documents.length ? JSON.stringify(documents) : null);
+    return ticket;
+  }
+
+  createResearchTicket(
+    sessionId: string,
+    question: string,
+    documents: readonly ResearchDocument[] = [],
+  ): ResearchTicket {
+    return this.#transaction(() => this.#insertResearch(sessionId, question, null, documents));
+  }
+
+  getResearchTicket(id: string): ResearchTicket | null {
+    const payload = this.#db.prepare("SELECT payload_json FROM tickets WHERE id = ?").get(id)?.payload_json;
+    return typeof payload === "string" ? (JSON.parse(payload) as ResearchTicket) : null;
+  }
+
+  getResearchByCall(sessionId: string, callId: string): ResearchTicket | null {
+    const id = this.#db
+      .prepare("SELECT ticket_id FROM research_inputs WHERE session_id = ? AND call_id = ?")
+      .get(sessionId, callId)?.ticket_id;
+    return typeof id === "string" ? this.getResearchTicket(id) : null;
+  }
+
+  claimResearchWorkflow(sessionId: string, callId: string, question: string, allowCreate: boolean): ResearchTicket {
+    return this.#transaction(() => {
+      const prior = this.getResearchByCall(sessionId, callId);
+      if (prior) return prior;
+      const prepared = this.#db
+        .prepare("SELECT ticket_id, call_id FROM research_inputs WHERE session_id = ? AND product = 1")
+        .get(sessionId);
+      if (prepared && prepared.call_id === null) {
+        const ticket = this.getResearchTicket(String(prepared.ticket_id));
+        if (!ticket || ticket.finishedAt) throw new Error("Research request is closed");
+        this.#db.prepare("UPDATE research_inputs SET call_id = ? WHERE ticket_id = ?").run(callId, ticket.id);
+        return ticket;
+      }
+      if (prepared || !allowCreate) throw new Error("No unclaimed research request for this session");
+      return this.#insertResearch(sessionId, question, callId, []);
+    });
+  }
+
+  getResearchDocuments(id: string): ResearchDocument[] {
+    const data = this.#db
+      .prepare("SELECT documents_json FROM research_inputs WHERE ticket_id = ?")
+      .get(id)?.documents_json;
+    return typeof data === "string" ? (JSON.parse(data) as ResearchDocument[]) : [];
+  }
+
+  updateResearchTicket(id: string, mutate: (ticket: ResearchTicket) => void): ResearchTicket {
+    return this.#transaction(() => {
+      const ticket = this.getResearchTicket(id);
+      if (!ticket) throw new Error("Unknown research ticket");
+      if (ticket.finishedAt) return ticket;
+      mutate(ticket);
+      this.saveTicket(ticket);
+      if (ticket.finishedAt)
+        this.#db.prepare("UPDATE research_inputs SET documents_json = NULL WHERE ticket_id = ?").run(id);
+      return ticket;
+    });
+  }
+
+  abortResearchTicket(id: string): void {
+    this.updateResearchTicket(id, (ticket) => {
+      ticket.status = "failed";
+      ticket.finishedAt = new Date().toISOString();
+      for (const task of ticket.assignments) {
+        if (task.status === "pending" || task.status === "running") {
+          task.status = "failed";
+          task.error = "Research interrupted";
+          task.finishedAt = ticket.finishedAt;
+        }
+      }
+    });
+  }
+
+  bindResearchAssignment(rootSession: string, call: string, childSession: string, role: RetrievalAgent) {
+    return this.#transaction(() => {
+      const ticket = this.getResearchByCall(rootSession, call);
+      if (!ticket || ticket.finishedAt) throw new Error("Inactive research workflow");
+      const attached = this.#db
+        .prepare("SELECT 1 AS attached FROM research_inputs WHERE ticket_id = ? AND documents_json IS NOT NULL")
+        .get(ticket.id);
+      if (Boolean(attached) !== (role === "documents")) throw new Error("Tool outside research source scope");
+      const assignment = ticket.assignments.findLast(
+        (task) => task.status === "running" && task.role === (role === "documents" ? "literature" : role),
+      );
+      if (!assignment || (assignment.sessionId && assignment.sessionId !== childSession))
+        throw new Error("Inactive research assignment");
+      if (!assignment.sessionId) {
+        assignment.sessionId = childSession;
+        this.saveTicket(ticket);
+      }
+      return { ticketId: ticket.id, assignmentId: assignment.id };
+    });
+  }
+
+  getAssignmentEvidence(assignment: string): EvidenceHit[] {
+    return this.#db
+      .prepare("SELECT payload_json FROM research_evidence WHERE assignment_id = ? ORDER BY rowid")
+      .all(assignment)
+      .map((row) => JSON.parse(String(row.payload_json)) as EvidenceHit);
+  }
+
+  freezeEvidence(ticketId: string, assignmentId: string, hit: EvidenceHit): void {
+    this.#transaction(() => {
+      const ticket = this.getResearchTicket(ticketId);
+      if (
+        !ticket ||
+        ticket.finishedAt ||
+        !ticket.assignments.some((a) => a.id === assignmentId && a.status === "running")
+      ) {
+        throw new Error("Research assignment closed before evidence was received");
+      }
+      this.#db
+        .prepare("INSERT OR IGNORE INTO research_evidence VALUES (?, ?, ?)")
+        .run(assignmentId, hit.evidenceId, JSON.stringify(hit));
+    });
+  }
+
+  reserveWebFetch(assignment: string, callId: string, limit: number): boolean {
+    return this.#transaction(() => {
+      if (
+        this.#db
+          .prepare("SELECT 1 FROM research_web_fetches WHERE assignment_id = ? AND call_id = ?")
+          .get(assignment, callId)
+      )
+        return true;
+      const count = this.#db
+        .prepare("SELECT count(*) AS n FROM research_web_fetches WHERE assignment_id = ?")
+        .get(assignment);
+      if (Number(count?.n) >= limit) return false;
+      this.#db.prepare("INSERT INTO research_web_fetches VALUES (?, ?)").run(assignment, callId);
+      return true;
+    });
+  }
+
   listTickets(limit = 50): TicketSummary[] {
     const rows = this.#db
       .prepare(
@@ -138,15 +327,6 @@ export class AutoresearchStore implements ResearchRepositories {
       createdAt: row.created_at,
       finishedAt: row.finished_at,
     }));
-  }
-
-  saveSession(session: SessionRecord): void {
-    this.#db
-      .prepare(
-        `INSERT OR REPLACE INTO sessions (id, role, parent_session_id, events_json, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(session.id, session.role, session.parentSessionId, JSON.stringify(session.events), session.createdAt);
   }
 
   savePaper(paper: PaperDraft): void {

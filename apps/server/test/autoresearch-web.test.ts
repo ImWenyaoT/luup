@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { afterEach, test, vi } from "vitest";
 
-import { createWebTools, validatePublicHttpUrl } from "../src/autoresearch/tools/web.ts";
-import type { AutoresearchRuntime } from "../src/autoresearch/types.ts";
+import { webFetch, validatePublicHttpUrl } from "../src/autoresearch/tools/web.ts";
+import { delegatedResearch } from "./research-tool-context.ts";
 
-function makeRuntime(): AutoresearchRuntime {
-  return { evidence: [] };
-}
+afterEach(() => vi.unstubAllGlobals());
 
 test("validatePublicHttpUrl 放行公网 HTTP(S) 并拦截内网与非法协议", () => {
   assert.equal(validatePublicHttpUrl("https://arxiv.org/abs/2401.00001").ok, true);
@@ -19,17 +17,15 @@ test("validatePublicHttpUrl 放行公网 HTTP(S) 并拦截内网与非法协议"
 });
 
 test("web_fetch 提取标题与正文，并尊重单次任务预算", async () => {
-  const runtime = makeRuntime();
-  const tools = createWebTools(runtime, async () => {
+  const { ctx, evidence } = delegatedResearch("web");
+  vi.stubGlobal("fetch", async () => {
     return new Response(
       "<html><head><title>Pulsar Study</title><style>body{color:red}</style></head><body><script>bad()</script><h1>Evidence</h1><p>Timing data &amp; bounds.</p></body></html>",
       { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
     );
   });
 
-  const toolOpts = (toolCallId: string) => ({ toolCallId, messages: [], context: undefined as never });
-
-  const fetched = (await tools.web_fetch.execute!({ url: "https://example.org/pulsar" }, toolOpts("t1"))) as {
+  const fetched = (await webFetch.execute({ url: "https://example.org/pulsar" }, ctx("t1"))) as {
     ok: boolean;
     title?: string;
     content?: string;
@@ -39,30 +35,25 @@ test("web_fetch 提取标题与正文，并尊重单次任务预算", async () =
   assert.match(fetched.content ?? "", /Evidence Timing data & bounds\./);
   assert.doesNotMatch(fetched.content ?? "", /bad\(\)|color:red/);
 
-  const blocked = (await tools.web_fetch.execute!({ url: "http://127.0.0.1:8000/api/config" }, toolOpts("t2"))) as {
+  const blocked = (await webFetch.execute({ url: "http://127.0.0.1:8000/api/config" }, ctx("t2"))) as {
     ok: boolean;
     error?: string;
   };
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error, "private_host_blocked");
 
-  const recorded = (await tools.web_record_finding.execute!(
-    {
-      title: "Pulsar Study",
-      url: "https://example.org/pulsar",
-      summary: "Confirmed timing bounds.",
-      query: "pulsar timing",
-    },
-    toolOpts("t3"),
-  )) as { evidence_id: string; locator: string };
-  assert.equal(recorded.evidence_id, "web_0001");
-  assert.equal(recorded.locator, "web:https://example.org/pulsar");
-  assert.equal(runtime.evidence.length, 1);
+  assert.equal(evidence().length, 1);
+  assert.equal(evidence()[0]?.locator, "web:https://example.org/pulsar");
+  assert.match(evidence()[0]?.summary ?? "", /Evidence Timing data & bounds/);
+  await assert.rejects(
+    async () => webFetch.execute({ url: "https://example.org/spoof" }, ctx("t3", "other-workflow")),
+    /Inactive research workflow/,
+  );
 
   for (let i = 0; i < 11; i += 1) {
-    await tools.web_fetch.execute!({ url: `https://example.org/${i}` }, toolOpts(`b_${i}`));
+    await webFetch.execute({ url: `https://example.org/${i}` }, ctx(`b_${i}`));
   }
-  const overBudget = (await tools.web_fetch.execute!({ url: "https://example.org/overflow" }, toolOpts("b_over"))) as {
+  const overBudget = (await webFetch.execute({ url: "https://example.org/overflow" }, ctx("b_over"))) as {
     ok: boolean;
     error?: string;
   };

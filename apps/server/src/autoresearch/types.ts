@@ -24,8 +24,3 @@ export type AutoresearchGate = {
   critique: CritiqueResult | null;
   evidenceCount: number;
 };
-
-export type AutoresearchRuntime = {
-  evidence: EvidenceHit[];
-  evidencePrefix?: string;
-};

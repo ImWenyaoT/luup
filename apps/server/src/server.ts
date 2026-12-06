@@ -98,8 +98,7 @@ export type ServerOptions = {
   reportError?: (message: string, error: unknown) => void;
   hostname?: string;
   port?: number;
-  autoresearch?: AutoresearchChatDeps;
-  mill?: MillRegistryDeps & { registry?: MillRegistry };
+  mill?: Pick<MillRegistryDeps, "createMill"> & { registry?: MillRegistry };
   /** 桌面打包单源模式：可选静态导出前端目录。 */
   staticDir?: string;
   /** 论文落盘目录覆盖（默认 outputs/papers）。 */
@@ -129,8 +128,7 @@ function createElysiaApp(options: ServerOptions) {
     get runtime() {
       return mode;
     },
-    repos: store,
-    ...options.autoresearch,
+    store,
   };
   const millRegistry =
     options.mill?.registry ??
@@ -139,7 +137,6 @@ function createElysiaApp(options: ServerOptions) {
         return mode;
       },
       store,
-      webFetcher: options.autoresearch?.webFetcher,
       createMill: options.mill?.createMill,
     });
 
@@ -421,7 +418,7 @@ function createElysiaApp(options: ServerOptions) {
     )
     .post("/api/chat", ({ request, body }) => {
       if (!authorized(request)) return unauthorized("/api/chat", request);
-      return handleChat(request, body, mode, autoresearchDeps);
+      return handleChat(request, body, autoresearchDeps);
     })
     .post("/api/autoresearch/chat", async ({ request, body }) => {
       if (!authorized(request)) return unauthorized("/api/autoresearch/chat", request);
@@ -704,6 +701,7 @@ export function createApp(options: ServerOptions): LuupServer {
 
 export function createDefaultApp(options: Pick<ServerOptions, "hostname" | "port" | "staticDir"> = {}) {
   const store = new AutoresearchStore(process.env.LUUP_DATABASE || "outputs/runtime/luup.db");
+  store.reconcileInterruptedMills();
   const mode = runtimeMode();
   const server = createApp({
     store,

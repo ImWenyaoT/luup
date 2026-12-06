@@ -52,7 +52,7 @@ test("packaged 模式拉起单源子进程、解析动态端口并可干净停�
   const work = mkdtempSync(path.join(tmpdir(), "luup-desktop-pkg-"));
   const resourcesPath = path.join(work, "resources");
   const userDataDir = path.join(work, "userData");
-  const serverDir = path.join(resourcesPath, "server");
+  const serverDir = path.join(resourcesPath, "server", "dist");
   const webDir = path.join(resourcesPath, "web");
   mkdirSync(serverDir, { recursive: true });
   mkdirSync(webDir, { recursive: true });

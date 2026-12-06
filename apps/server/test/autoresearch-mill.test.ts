@@ -7,7 +7,7 @@ import { onTestFinished, test } from "vitest";
 import { ResearchMill } from "../src/autoresearch/mill/mill.ts";
 import { createFsPaperStore, createMemoryPaperStore } from "../src/autoresearch/mill/paper-store.ts";
 import { MillRegistry } from "../src/autoresearch/mill/registry.ts";
-import type { RunResearchResult } from "../src/autoresearch/engine/engine.ts";
+import type { RunResearchResult } from "../src/autoresearch/eve-client.ts";
 import type { ResearchTicket } from "../src/autoresearch/domain.ts";
 import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 import { createApp } from "../src/server.ts";
@@ -79,13 +79,11 @@ test("ResearchMill：产量门达标才 completed", async () => {
   const papers = createMemoryPaperStore();
   const mill = new ResearchMill({
     paperStore: papers,
-    engine: {
-      async runResearch(question) {
-        calls += 1;
-        // 第 1 张拒，后两张过 → 目标 2 篇
-        if (calls === 1) return rejectedResult(question, calls);
-        return verifiedResult(question, calls);
-      },
+    async runResearch(question) {
+      calls += 1;
+      // 第 1 张拒，后两张过 → 目标 2 篇
+      if (calls === 1) return rejectedResult(question, calls);
+      return verifiedResult(question, calls);
     },
   });
 
@@ -106,10 +104,8 @@ test("ResearchMill：产量门达标才 completed", async () => {
 
 test("ResearchMill：票用尽未达产量 → exhausted", async () => {
   const mill = new ResearchMill({
-    engine: {
-      async runResearch(question) {
-        return rejectedResult(question, 1);
-      },
+    async runResearch(question) {
+      return rejectedResult(question, 1);
     },
   });
   mill.start({
@@ -133,11 +129,9 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
     createMill: () =>
       new ResearchMill({
         onUpdate: (snap) => store.saveMillSnapshot(snap),
-        engine: {
-          async runResearch(question) {
-            n += 1;
-            return verifiedResult(question, n);
-          },
+        async runResearch(question) {
+          n += 1;
+          return verifiedResult(question, n);
         },
       }),
   });

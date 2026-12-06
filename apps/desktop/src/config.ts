@@ -67,7 +67,7 @@ export function loadDesktopConfig(
     ...(options.userDataDir ? { userDataDir: options.userDataDir } : {}),
     ...(resourcesPath
       ? {
-          bundleServerPath: path.join(resourcesPath, "server", "server.mjs"),
+          bundleServerPath: path.join(resourcesPath, "server", "dist", "server.mjs"),
           bundleWebDir: path.join(resourcesPath, "web"),
         }
       : {}),

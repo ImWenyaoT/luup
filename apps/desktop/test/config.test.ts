@@ -33,7 +33,10 @@ test("打包态默认单源、随机端口、live runtime 与内置资源路径"
   assert.equal(config.apiOrigin, "http://127.0.0.1:0");
   assert.equal(config.webOrigin, "http://127.0.0.1:0");
   assert.equal(config.userDataDir, "/tmp/luup-user-data");
-  assert.equal(config.bundleServerPath, path.join("/Applications/Luup.app/Contents/Resources", "server", "server.mjs"));
+  assert.equal(
+    config.bundleServerPath,
+    path.join("/Applications/Luup.app/Contents/Resources", "server", "dist", "server.mjs"),
+  );
   assert.equal(config.bundleWebDir, path.join("/Applications/Luup.app/Contents/Resources", "web"));
   assert.equal(desktopEntryUrl(config, "http://127.0.0.1:54321"), "http://127.0.0.1:54321/");
   assert.equal(healthUrl(config, "http://127.0.0.1:54321"), "http://127.0.0.1:54321/health");

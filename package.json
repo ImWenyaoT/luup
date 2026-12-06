@@ -8,7 +8,7 @@
     "dev:web": "pnpm --filter @luup/frontend dev",
     "dev:desktop": "pnpm --filter @luup/desktop dev",
     "build": "turbo run build --filter=@luup/server --filter=@luup/frontend --filter=@luup/desktop",
-    "build:desktop": "pnpm --filter @luup/server run build:bundle && pnpm --filter @luup/frontend run build:static && pnpm --filter @luup/desktop run pack:mac",
+    "build:desktop": "pnpm --filter @luup/server run build && pnpm --filter @luup/frontend run build:static && pnpm --filter @luup/desktop run pack:mac",
     "start": "pnpm run build && turbo run start --parallel --filter=@luup/server --filter=@luup/frontend",
     "start:api": "pnpm --filter @luup/server start",
     "start:web": "pnpm --filter @luup/frontend start",
@@ -21,7 +21,7 @@
     "lint:fix": "oxlint --type-aware --deny-warnings --report-unused-disable-directives -D typescript/await-thenable -D typescript/no-floating-promises -D typescript/no-misused-promises -D typescript/only-throw-error -D typescript/switch-exhaustiveness-check --fix .",
     "format": "oxfmt --write 'apps/**/*.{ts,tsx,json,css,html}' package.json turbo.json .oxfmtrc.json",
     "format:check": "oxfmt --check 'apps/**/*.{ts,tsx,json,css,html}' package.json turbo.json .oxfmtrc.json",
-    "ci": "turbo run typecheck && pnpm run lint && pnpm run format:check && LUUP_API_ORIGIN=http://127.0.0.1:8000 turbo run build && pnpm --filter @luup/server test:coverage && pnpm --filter @luup/frontend test:coverage && pnpm run build:agent",
+    "ci": "turbo run typecheck && pnpm run lint && pnpm run format:check && LUUP_API_ORIGIN=http://127.0.0.1:8000 turbo run build && pnpm --filter @luup/server test:coverage && pnpm --filter @luup/frontend test:coverage",
     "build:agent": "pnpm --filter @luup/server build:agent",
     "dev:agent": "pnpm --filter @luup/server dev:agent"
   },

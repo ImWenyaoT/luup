@@ -1,39 +1,53 @@
-import { expect, test, vi } from "vitest";
-import { MockLanguageModelV4 } from "ai/test";
+import { afterEach, expect, onTestFinished, test, vi } from "vitest";
+import * as eve from "../src/autoresearch/eve-client.ts";
+import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 import { handleChat } from "../src/api/chat.ts";
 import * as providers from "../src/seams/providers.ts";
 
-test("普通聊天按顺序向模型传递之前的问答和当前追问", async () => {
-  const model = new MockLanguageModelV4({
-    doStream: {
-      stream: new ReadableStream({
-        start(controller) {
-          controller.enqueue({ type: "text-start", id: "reply" });
-          controller.enqueue({ type: "text-delta", id: "reply", delta: "你好" });
-          controller.enqueue({ type: "text-end", id: "reply" });
-          controller.close();
-        },
-      }),
-    },
-  });
+afterEach(() => vi.restoreAllMocks());
+function deps(runtime: "live" | "deterministic") {
+  const store = new AutoresearchStore(":memory:");
+  onTestFinished(() => store.close());
+  return { store, runtime };
+}
+function respond(reply: string, data?: { options: string[] }) {
+  return {
+    status: "completed" as const,
+    outcome: "handled" as const,
+    deliveryId: "delivery",
+    sessionId: "session",
+    sessionEnded: false,
+    reply,
+    data,
+    interactions: [],
+  };
+}
+
+test("普通聊天把历史和本轮问题分别交给 Eve", async () => {
+  const send = vi.spyOn(eve, "sendEveTurn").mockResolvedValue(respond("你好"));
   vi.spyOn(providers, "providerConfigStatus").mockReturnValue({
     ...providers.providerConfigStatus(),
     credential: "environment",
   });
-  vi.spyOn(providers, "createLanguageModel").mockReturnValue(model);
   try {
     const messages = [
       { role: "user", parts: [{ type: "text", text: "我叫小周" }] },
       { role: "assistant", parts: [{ type: "step-start" }, { type: "text", text: "你好，小周" }] },
       { role: "user", parts: [{ type: "text", text: "我叫什么？" }] },
     ];
-    const res = await handleChat(new Request("http://localhost/api/chat"), { messages }, "live");
+    const res = await handleChat(new Request("http://localhost/api/chat"), { messages }, deps("live"));
     expect(await res.text()).toContain("你好");
-    expect(model.doStreamCalls[0]?.prompt).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "我叫小周" }] },
-      { role: "assistant", content: [{ type: "text", text: "你好，小周" }] },
-      { role: "user", content: [{ type: "text", text: "我叫什么？" }] },
-    ]);
+    expect(send).toHaveBeenCalledWith(
+      "我叫什么？",
+      expect.objectContaining({
+        mode: "live",
+        intent: "chat",
+        history: [
+          { role: "user", text: "我叫小周" },
+          { role: "assistant", text: "你好，小周" },
+        ],
+      }),
+    );
   } finally {
     vi.restoreAllMocks();
   }
@@ -45,7 +59,8 @@ test("不明确的研究先选范围，选择、自由输入与普通消息分�
   const choices = { topic: "低光增强", options: ["比较现有方法和适用条件"] };
   const previous = { role: "assistant", parts: [{ type: "data-research-choices", data: choices }] };
   const { researchIntent } = await import("../src/api/research-intent.ts");
-  const scope = await handleChat(request, { messages: [user("帮我研究一下")] }, "deterministic");
+  vi.spyOn(eve, "sendEveTurn").mockImplementation(async (message) => respond("", JSON.parse(message)));
+  const scope = await handleChat(request, { messages: [user("帮我研究一下")] }, deps("deterministic"));
   expect(await scope.text()).toContain("data-research-choices");
   expect(researchIntent([user("聊聊低光增强"), user("帮我研究一下")])).toMatchObject({
     choices: { topic: "聊聊低光增强" },
@@ -66,13 +81,14 @@ test("已附资料时，模糊请求给出本次文件的研究角度", async ()
   const extracted = await extractDocument({ file: new File(["方法\f实验"], "自己的笔记.md") });
   const doc = await extracted.json();
   expect(doc.pages).toEqual(["方法", "实验"]);
+  vi.spyOn(eve, "sendEveTurn").mockImplementation(async (message) => respond("", JSON.parse(message)));
   const scope = await handleChat(
     new Request("http://localhost/api/chat"),
     {
       documents: [doc],
       messages: [{ role: "user", parts: [{ type: "text", text: "帮我研究一下" }] }],
     },
-    "deterministic",
+    deps("deterministic"),
   );
   const body = await scope.text();
   expect(body).toContain("自己的笔记.md");

@@ -1,22 +1,19 @@
 import { providerConfigStatus } from "../../seams/providers.ts";
-import { createResearchRuntime } from "../runtime.ts";
+import { runEveResearch } from "../eve-client.ts";
 import type { AutoresearchStore } from "../store/sqlite.ts";
-import type { WebFetcher } from "../tools/web.ts";
 import { ResearchMill } from "./mill.ts";
 import { createFsPaperStore, type PaperStore } from "./paper-store.ts";
 import type { MillSnapshot, PaperDraft, StartMillInput } from "./types.ts";
 
 export type MillRegistryDeps = {
   createMill?: () => ResearchMill;
-  webFetcher?: WebFetcher;
   paperStore?: PaperStore;
-  store?: AutoresearchStore;
+  store: AutoresearchStore;
   /** live | deterministic；缺省看 LUUP_RUNTIME。 */
   runtime?: "live" | "deterministic";
 };
 
-function composePaperStore(fsStore: PaperStore, dbStore?: AutoresearchStore): PaperStore {
-  if (!dbStore) return fsStore;
+function composePaperStore(fsStore: PaperStore, dbStore: AutoresearchStore): PaperStore {
   return {
     save(paper: PaperDraft) {
       dbStore.savePaper(paper);
@@ -31,9 +28,9 @@ export class MillRegistry {
   #restoredSnapshot: MillSnapshot | null = null;
   readonly #deps: MillRegistryDeps;
 
-  constructor(deps: MillRegistryDeps = {}) {
+  constructor(deps: MillRegistryDeps) {
     this.#deps = deps;
-    this.#restoredSnapshot = deps.store?.latestMillSnapshot() ?? null;
+    this.#restoredSnapshot = deps.store.latestMillSnapshot();
   }
 
   status(): MillSnapshot | { status: "idle" } {
@@ -55,15 +52,11 @@ export class MillRegistry {
     const mill =
       this.#deps.createMill?.() ??
       new ResearchMill({
-        engine: createResearchRuntime({
-          runtime,
-          webFetcher: this.#deps.webFetcher,
-          repos: dbStore,
-        }),
+        runResearch: (question, options) => runEveResearch(question, { runtime, store: dbStore, ...options }),
         tickDelayMs: Number(process.env.LUUP_MILL_TICK_MS ?? 0) || 0,
         paperStore: composePaperStore(basePaperStore, dbStore),
         onUpdate: (snapshot) => {
-          dbStore?.saveMillSnapshot(snapshot);
+          dbStore.saveMillSnapshot(snapshot);
         },
       });
     this.#mill = mill;

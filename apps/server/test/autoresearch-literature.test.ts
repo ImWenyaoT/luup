@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 
-import { createLiteratureTools } from "../src/autoresearch/tools/literature.ts";
-import type { AutoresearchRuntime } from "../src/autoresearch/types.ts";
+import { arxivSearch, crossrefSearch } from "../src/autoresearch/tools/literature.ts";
+import { delegatedResearch } from "./research-tool-context.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -32,7 +32,7 @@ const crossrefJson = {
   },
 };
 
-test("createLiteratureTools 检索 arXiv 与 Crossref 并冻结证据 ID", async () => {
+test("原生文献工具检索 arXiv 与 Crossref 并冻结证据 ID", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string | URL) => {
@@ -44,26 +44,23 @@ test("createLiteratureTools 检索 arXiv 与 Crossref 并冻结证据 ID", async
     }),
   );
 
-  const runtime: AutoresearchRuntime = { evidence: [] };
-  const tools = createLiteratureTools(runtime);
-  const toolOpts = (toolCallId: string) => ({ toolCallId, messages: [], context: undefined as never });
-
-  const arxivRes = (await tools.arxiv_search.execute!({ query: "neutron star merger" }, toolOpts("a1"))) as {
+  const { ctx, evidence } = delegatedResearch("literature");
+  const arxivRes = (await arxivSearch.execute({ query: "neutron star merger" }, ctx("a1"))) as {
     status: string;
     citations: Array<{ evidence_id: string; locator: string; year: number | null }>;
   };
   assert.equal(arxivRes.status, "succeeded");
-  assert.equal(arxivRes.citations[0]?.evidence_id, "lit_0001");
+  assert.equal(arxivRes.citations[0]?.evidence_id, evidence()[0]?.evidenceId);
   assert.equal(arxivRes.citations[0]?.locator, "arxiv:2401.11111v1");
   assert.equal(arxivRes.citations[0]?.year, 2024);
 
-  const crossrefRes = (await tools.crossref_search.execute!({ query: "kilonova spectra" }, toolOpts("c1"))) as {
+  const crossrefRes = (await crossrefSearch.execute({ query: "kilonova spectra" }, ctx("c1"))) as {
     status: string;
     citations: Array<{ evidence_id: string; locator: string; year: number | null }>;
   };
   assert.equal(crossrefRes.status, "succeeded");
-  assert.equal(crossrefRes.citations[0]?.evidence_id, "lit_0002");
+  assert.equal(crossrefRes.citations[0]?.evidence_id, evidence()[1]?.evidenceId);
   assert.equal(crossrefRes.citations[0]?.locator, "doi:10.1000/test-doi");
   assert.equal(crossrefRes.citations[0]?.year, 2024);
-  assert.equal(runtime.evidence.length, 2);
+  assert.equal(evidence().length, 2);
 }, 15_000);

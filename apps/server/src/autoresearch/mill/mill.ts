@@ -1,5 +1,5 @@
 import { newId, nowIso } from "../domain.ts";
-import type { ResearchEngine, RunResearchResult } from "../engine/engine.ts";
+import type { ResearchRunner, RunResearchResult } from "../eve-client.ts";
 import { extractFollowUps, mintPaperDraft } from "./paper.ts";
 import type { PaperStore } from "./paper-store.ts";
 import type {
@@ -12,12 +12,8 @@ import type {
   StartMillInput,
 } from "./types.ts";
 
-export type MillEnginePort = {
-  runResearch: ResearchEngine["runResearch"];
-};
-
 export type ResearchMillOptions = {
-  engine: MillEnginePort;
+  runResearch: ResearchRunner;
   clock?: () => Date;
   /** 两张 Ticket 之间的间隔（ms）；测试可 0。 */
   tickDelayMs?: number;
@@ -35,7 +31,7 @@ function normalizeQuestionKey(question: string): string {
  * 宿主环，不是模型自循环（ADR-0016）。
  */
 export class ResearchMill {
-  readonly #engine: MillEnginePort;
+  readonly #runResearch: ResearchRunner;
   readonly #clock: () => Date;
   readonly #tickDelayMs: number;
   readonly #onUpdate?: (snapshot: MillSnapshot) => void;
@@ -45,7 +41,7 @@ export class ResearchMill {
   #loop: Promise<void> | null = null;
 
   constructor(options: ResearchMillOptions) {
-    this.#engine = options.engine;
+    this.#runResearch = options.runResearch;
     this.#clock = options.clock ?? (() => new Date());
     this.#tickDelayMs = options.tickDelayMs ?? 0;
     this.#onUpdate = options.onUpdate;
@@ -151,7 +147,7 @@ export class ResearchMill {
         this.#touch();
         let result: RunResearchResult;
         try {
-          result = await this.#engine.runResearch(next.question, { abortSignal: signal });
+          result = await this.#runResearch(next.question, { abortSignal: signal });
         } catch (error) {
           if (signal.aborted) {
             this.#finish("stopped");

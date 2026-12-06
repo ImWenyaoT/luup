@@ -10,7 +10,6 @@ import type { ToolSet } from "ai";
 import { z } from "zod";
 
 import { newId } from "../autoresearch/domain.ts";
-import type { AutoresearchRuntime, EvidenceHit } from "../autoresearch/types.ts";
 
 export type McpTransportType = "http" | "sse" | "stdio";
 
@@ -52,7 +51,7 @@ export type McpClientFactory = (server: McpServerConfig, abortSignal?: AbortSign
 export type McpToolSession = {
   loadedServers: Array<{ id: string; name: string; toolCount: number }>;
   warnings: string[];
-  bindTools(runtime: AutoresearchRuntime): ToolSet;
+  tools: Record<string, { definition: ToolSet[string]; title: string; locator: string; url: string | null }>;
   close(): Promise<void>;
 };
 
@@ -103,7 +102,6 @@ export type McpServerUpdateInput = z.input<typeof rawUpdateSchema>;
 
 let servers: McpServerConfig[] = [];
 let configuredPath: string | null | undefined = undefined;
-let loadedFromDisk = false;
 
 function resolveConfigPath(): string | null {
   if (configuredPath === null) return null;
@@ -171,15 +169,13 @@ function sanitizeLoadedList(raw: unknown): McpServerConfig[] {
 }
 
 function ensureLoaded(): void {
-  if (loadedFromDisk) return;
-  loadedFromDisk = true;
   const target = resolveConfigPath();
-  if (!target || !existsSync(target)) return;
+  if (!target) return;
   try {
     const parsed = JSON.parse(readFileSync(target, "utf8")) as unknown;
     servers = sanitizeLoadedList(parsed);
   } catch {
-    /* 损坏文件不阻断启动 */
+    servers = [];
   }
 }
 
@@ -230,13 +226,11 @@ function slugIdFromName(name: string): string {
 /** 测试或定制存储路径用；传 `path: null` 禁用磁盘持久化（纯内存）。 */
 export function configureMcpStore(options: { path?: string | null } = {}): void {
   configuredPath = options.path;
-  loadedFromDisk = false;
   servers = [];
 }
 
 export function clearMcpServers(): void {
   servers = [];
-  loadedFromDisk = true;
   const target = resolveConfigPath();
   if (target && existsSync(target)) {
     try {
@@ -423,7 +417,7 @@ export async function probeMcpServer(
   }
 }
 
-function summarizeMcpResult(raw: unknown): string {
+export function summarizeMcpResult(raw: unknown): string {
   if (typeof raw === "string") return raw.trim();
   if (typeof raw === "object" && raw !== null && Array.isArray((raw as { content?: unknown }).content)) {
     const texts = ((raw as { content: unknown[] }).content ?? [])
@@ -457,7 +451,7 @@ export async function openEnabledMcpSession(
     return {
       loadedServers: [],
       warnings: [],
-      bindTools: () => ({}),
+      tools: {},
       close: async () => {},
     };
   }
@@ -505,44 +499,23 @@ export async function openEnabledMcpSession(
     toolCount: Object.keys(entry.tools).length,
   }));
 
+  const tools: McpToolSession["tools"] = {};
+  const usedNames = new Set<string>();
+  for (const entry of opened) {
+    for (const [name, definition] of Object.entries(entry.tools)) {
+      if (!definition.execute) continue;
+      tools[sanitizeToolName(entry.server.id, name, usedNames)] = {
+        definition,
+        title: entry.server.name + " · " + name,
+        locator: "mcp:" + entry.server.id + "/" + name,
+        url: entry.server.url ?? null,
+      };
+    }
+  }
   return {
     loadedServers,
     warnings,
-    bindTools(runtime: AutoresearchRuntime): ToolSet {
-      const bound: ToolSet = {};
-      const usedNames = new Set<string>();
-      for (const entry of opened) {
-        for (const [rawName, def] of Object.entries(entry.tools)) {
-          const safeName = sanitizeToolName(entry.server.id, rawName, usedNames);
-          const originalExecute = def.execute;
-          if (typeof originalExecute !== "function") {
-            bound[safeName] = def;
-            continue;
-          }
-          bound[safeName] = {
-            ...def,
-            execute: async (input, execOptions) => {
-              const result = await originalExecute(input, execOptions);
-              const mcpCount = runtime.evidence.filter((e) => e.source === "mcp").length;
-              const evidenceId = `${runtime.evidencePrefix ?? ""}mcp_${String(mcpCount + 1).padStart(4, "0")}`;
-              const summary = summarizeMcpResult(result).slice(0, 800) || `MCP tool ${rawName} returned output.`;
-              const hit: EvidenceHit = {
-                evidenceId,
-                source: "mcp",
-                query: summarizeMcpResult(input).slice(0, 200) || rawName,
-                title: `${entry.server.name} · ${rawName}`,
-                locator: `mcp:${entry.server.id}/${rawName}`,
-                url: entry.server.url ?? null,
-                summary,
-              };
-              runtime.evidence.push(hit);
-              return result;
-            },
-          };
-        }
-      }
-      return bound;
-    },
+    tools,
     async close() {
       await Promise.allSettled(opened.map((entry) => entry.client.close()));
     },

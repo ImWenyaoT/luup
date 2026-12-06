@@ -67,7 +67,9 @@ function ensureLoaded(): void {
   if (loadedFromDisk) return;
   loadedFromDisk = true;
   const target = resolveConfigPath();
-  if (!target || !existsSync(target)) return;
+  if (!target) return;
+  override = {};
+  if (!existsSync(target)) return;
   try {
     const parsed = JSON.parse(readFileSync(target, "utf8")) as unknown;
     override = sanitizeLoadedOverride(parsed);

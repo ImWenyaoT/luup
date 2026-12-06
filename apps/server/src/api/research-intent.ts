@@ -1,4 +1,4 @@
-import { createUIMessageStream, createUIMessageStreamResponse, generateText, Output, type LanguageModel } from "ai";
+import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import { z } from "zod";
 
 const choicesSchema = z.object({ topic: z.string().max(2000), options: z.array(z.string().max(400)).max(4) });
@@ -56,26 +56,7 @@ export function researchIntent(messages: Message[]): { question: string } | { ch
   };
 }
 
-export async function requestResearchChoice(
-  choices: Choices,
-  model?: LanguageModel,
-  signal?: AbortSignal,
-): Promise<Response> {
-  if (choices.topic && model) {
-    try {
-      const result = await generateText({
-        model,
-        abortSignal: signal,
-        system:
-          "你是 Luup 的研究助手。针对给定话题提出 2 至 3 个简短、可直接检索的中文研究问题，分别代表有意义的不同方向。保留主题中的实体、方法或约束，避免通用菜单和预设结论。只输出选项。",
-        prompt: choices.topic,
-        output: Output.object({ schema: z.object({ options: z.array(z.string().min(2).max(160)).min(2).max(3) }) }),
-      });
-      choices = { ...choices, options: [...new Set(result.output.options)] };
-    } catch (error) {
-      if (signal?.aborted) throw error;
-    }
-  }
+export function requestResearchChoice(choices: Choices): Response {
   const prompt = choices.topic
     ? "关于「" + choices.topic + "」，你最想先弄清哪一点？可以选一个角度，也可以直接写具体问题。"
     : "你想查什么？可以选个问题试试，也可以直接告诉我你自己的题目。";

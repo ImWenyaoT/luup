@@ -1,19 +1,12 @@
-import { tool } from "ai";
+import { defineTool } from "eve/tools";
 import { z } from "zod";
 
-import type { AutoresearchRuntime, EvidenceHit } from "../types.ts";
+import { withAssignment } from "./assignment.ts";
 
 const MAX_WEB_FETCHES = 12;
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_CONTENT_CHARS = 10_000;
-
-export type WebFetcher = (
-  url: string,
-  init: { signal?: AbortSignal; headers?: Record<string, string> },
-) => Promise<Response>;
-
-const defaultWebFetcher: WebFetcher = (url, init) => fetch(url, init);
 
 function isPrivateOrLoopbackHost(rawHost: string): boolean {
   const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase();
@@ -75,99 +68,64 @@ function extractTitleAndText(raw: string, contentType: string): { title: string;
   return { title, content: stripped };
 }
 
-function nextEvidenceId(runtime: AutoresearchRuntime): string {
-  // web_ 前缀：与 literature 工人错开，避免 Engine 合并时 ID 碰撞。
-  return `${runtime.evidencePrefix ?? ""}web_${String(runtime.evidence.length + 1).padStart(4, "0")}`;
-}
+export const webFetch = defineTool({
+  description: "Fetch a public HTTP/HTTPS webpage or primary source text and return clean text.",
+  inputSchema: z.object({
+    url: z.string().url(),
+  }),
+  execute: ({ url }, ctx) =>
+    withAssignment("web", ctx, async ({ store, assignmentId, freeze }) => {
+      const { abortSignal } = ctx;
+      const check = validatePublicHttpUrl(url);
+      if (!check.ok) {
+        return { ok: false, error: check.error };
+      }
+      if (!store.reserveWebFetch(assignmentId, ctx.callId, MAX_WEB_FETCHES)) {
+        return { ok: false, error: "web fetch budget exceeded (" + MAX_WEB_FETCHES + ")" };
+      }
 
-/** 零外部 CLI 依赖的内置网页抓取与证据冻结工具。 */
-export function createWebTools(runtime: AutoresearchRuntime, fetcher: WebFetcher = defaultWebFetcher) {
-  let fetchAttempts = 0;
-  const fetchedPages = new Set<string>();
-  return {
-    web_fetch: tool({
-      description: "Fetch a public HTTP/HTTPS webpage or primary source text and return clean text.",
-      inputSchema: z.object({
-        url: z.string().url(),
-      }),
-      execute: async ({ url }, { abortSignal }) => {
-        if (fetchAttempts >= MAX_WEB_FETCHES) {
-          return { ok: false, error: `web fetch budget exceeded (${MAX_WEB_FETCHES})` };
-        }
-        const check = validatePublicHttpUrl(url);
-        if (!check.ok) {
-          return { ok: false, error: check.error };
-        }
-        fetchAttempts++;
-
-        const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-        const signal = abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout;
-        let response: Response;
-        try {
-          response = await fetcher(check.url.toString(), {
-            signal,
-            headers: { "user-agent": "LuupAutoresearch/0.1" },
-          });
-        } catch (error) {
-          if (abortSignal?.aborted) throw error;
-          return {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-
-        if (!response.ok) {
-          return { ok: false, status: response.status, error: `HTTP ${response.status}` };
-        }
-
-        const buf = new Uint8Array(await response.arrayBuffer());
-        const sliced = buf.byteLength > MAX_BODY_BYTES ? buf.subarray(0, MAX_BODY_BYTES) : buf;
-        const decoded = new TextDecoder("utf-8", { fatal: false }).decode(sliced);
-        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-        const { title, content } = extractTitleAndText(decoded, contentType);
-        if (content.trim()) fetchedPages.add(check.url.toString());
-        const truncated = content.length > MAX_CONTENT_CHARS || buf.byteLength > MAX_BODY_BYTES;
+      const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+      const signal = abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout;
+      let response: Response;
+      try {
+        response = await fetch(check.url.toString(), {
+          signal,
+          headers: { "user-agent": "LuupAutoresearch/0.1" },
+        });
+      } catch (error) {
+        if (abortSignal?.aborted) throw error;
         return {
-          ok: true,
-          url: check.url.toString(),
-          title,
-          content: content.slice(0, MAX_CONTENT_CHARS),
-          truncated,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
         };
-      },
-    }),
+      }
 
-    web_record_finding: tool({
-      description: "Freeze a grounded web finding into the evidence ledger after reading a page.",
-      inputSchema: z.object({
-        title: z.string().min(1),
-        url: z.string().url(),
-        summary: z.string().min(1).max(2000),
-        query: z.string().min(1),
-      }),
-      execute: async ({ title, url, summary, query }) => {
-        const check = validatePublicHttpUrl(url);
-        if (!check.ok) {
-          return { ok: false, error: check.error };
-        }
-        if (!fetchedPages.has(check.url.toString())) return { ok: false, error: "fetch_page_first" };
-        const hit: EvidenceHit = {
-          evidenceId: nextEvidenceId(runtime),
-          source: "web",
-          query,
-          title,
-          locator: `web:${check.url.toString()}`,
-          url: check.url.toString(),
-          summary,
-        };
-        runtime.evidence.push(hit);
-        return {
-          evidence_id: hit.evidenceId,
-          title: hit.title,
-          locator: hit.locator,
-          url: hit.url,
-        };
-      },
+      if (!response.ok) {
+        return { ok: false, status: response.status, error: `HTTP ${response.status}` };
+      }
+
+      const buf = new Uint8Array(await response.arrayBuffer());
+      const sliced = buf.byteLength > MAX_BODY_BYTES ? buf.subarray(0, MAX_BODY_BYTES) : buf;
+      const decoded = new TextDecoder("utf-8", { fatal: false }).decode(sliced);
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      const { title, content } = extractTitleAndText(decoded, contentType);
+      if (!content.trim()) return { ok: false, error: "Page had no readable text" };
+      const summary = content.slice(0, MAX_CONTENT_CHARS);
+      const hit = freeze({
+        source: "web",
+        query: url,
+        title: title || check.url.hostname,
+        locator: "web:" + check.url.toString(),
+        url: check.url.toString(),
+        summary,
+      });
+      return {
+        ok: true,
+        url: hit.url,
+        title: hit.title,
+        content: summary,
+        evidence_id: hit.evidenceId,
+        truncated: content.length > MAX_CONTENT_CHARS || buf.byteLength > MAX_BODY_BYTES,
+      };
     }),
-  };
-}
+});

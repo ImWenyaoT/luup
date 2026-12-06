@@ -1,16 +1,10 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, onTestFinished, test } from "vitest";
-import { MockLanguageModelV4 } from "ai/test";
+import { afterEach, beforeEach, onTestFinished, test, vi } from "vitest";
 
-import { createResearchRuntime } from "../src/autoresearch/runtime.ts";
+import * as eve from "../src/autoresearch/eve-client.ts";
 import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 import { clearProviderOverride, configureProviderStore } from "../src/seams/providers.ts";
 import { createApp } from "../src/server.ts";
-
-const usage = {
-  inputTokens: { total: 3, noCache: 3, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 2, text: 2, reasoning: undefined },
-};
 
 beforeEach(() => {
   configureProviderStore({ path: null });
@@ -21,57 +15,24 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   configureProviderStore({ path: null });
   clearProviderOverride();
 });
 
-test("POST /api/autoresearch/chat 推流 reasoning 进度帧并落库 Ticket；无证据 FAIL-CLOSED", async () => {
+test("研究路由只输出经过证据审查的结果和进度", async () => {
   const store = new AutoresearchStore(":memory:");
-  const model = new MockLanguageModelV4({
-    doGenerate: [
-      {
-        content: [{ type: "text", text: "Lit mock." }],
-        finishReason: { unified: "stop", raw: undefined },
-        usage,
-        warnings: [],
-      },
-      {
-        content: [{ type: "text", text: "Web mock." }],
-        finishReason: { unified: "stop", raw: undefined },
-        usage,
-        warnings: [],
-      },
-      {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              verdict: "insufficient",
-              rationale: "no evidence",
-              gaps: [],
-            }),
-          },
-        ],
-        finishReason: { unified: "stop", raw: undefined },
-        usage,
-        warnings: [],
-      },
-    ],
+  vi.spyOn(eve, "runEveResearch").mockImplementation(async (q, options) => {
+    const ticket = store.createResearchTicket("eve-session", q);
+    options.onProgress?.("独立审查完成。");
+    return { ticket: { ...ticket, status: "rejected" }, deliveryText: "[host-gate] FAIL-CLOSED" };
   });
-  const server = createApp({
-    store,
-    runtime: "deterministic",
-    autoresearch: {
-      createEngine: (options) => createResearchRuntime({ ...options, runtime: "live", model }),
-      webFetcher: async () => new Response("", { status: 200 }),
-    },
-  });
+  const server = createApp({ store, runtime: "deterministic" });
   await server.ready;
   onTestFinished(async () => {
     await server.stop(true);
     store.close();
   });
-
   const res = await fetch(`${server.url.origin}/api/autoresearch/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -88,7 +49,7 @@ test("POST /api/autoresearch/chat 推流 reasoning 进度帧并落库 Ticket；�
   assert.equal(store.listTickets().length, 1);
 });
 
-test("默认 deterministic chat 走 DeterministicWorkerExecutor 且校验坏输入与缺凭据", async () => {
+test("独立研究入口校验空问题与实时凭据", async () => {
   const store = new AutoresearchStore(":memory:");
   const detServer = createApp({ store, runtime: "deterministic" });
   await detServer.ready;
@@ -96,18 +57,6 @@ test("默认 deterministic chat 走 DeterministicWorkerExecutor 且校验坏输�
     await detServer.stop(true);
     store.close();
   });
-
-  const okRes = await fetch(`${detServer.url.origin}/api/autoresearch/chat`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "Deterministic test?" }] }],
-    }),
-  });
-  assert.equal(okRes.status, 200);
-  const body = await okRes.text();
-  assert.match(body, /FAIL-CLOSED/);
-  assert.equal(store.listTickets().length, 1);
 
   const emptyMsgRes = await fetch(`${detServer.url.origin}/api/autoresearch/chat`, {
     method: "POST",
@@ -135,14 +84,8 @@ test("AbortError 中止时收尾 reasoning-end 且不写入伪造 FAIL-CLOSED �
   const server = createApp({
     store,
     runtime: "deterministic",
-    autoresearch: {
-      createEngine: () => ({
-        runResearch: async () => {
-          throw Object.assign(new Error("aborted"), { name: "AbortError" });
-        },
-      }),
-    },
   });
+  vi.spyOn(eve, "runEveResearch").mockRejectedValue(new DOMException("aborted", "AbortError"));
   await server.ready;
   onTestFinished(async () => {
     await server.stop(true);

@@ -3,17 +3,10 @@ import { createUIMessageStream, createUIMessageStreamResponse, type UIMessage } 
 import { providerConfigStatus } from "../seams/providers.ts";
 import type { ResearchDocument } from "./tools/documents.ts";
 import type { ResearchTicket } from "./domain.ts";
-import type { EngineEmit, ResearchRepositories } from "./engine/ports.ts";
-import { createResearchRuntime, type RuntimeOptions } from "./runtime.ts";
-import type { ResearchEngine } from "./engine/engine.ts";
-import type { WebFetcher } from "./tools/web.ts";
+import { runEveResearch, type RuntimeMode } from "./eve-client.ts";
+import type { AutoresearchStore } from "./store/sqlite.ts";
 
-export type AutoresearchChatDeps = {
-  createEngine?: (options: RuntimeOptions) => Pick<ResearchEngine, "runResearch">;
-  webFetcher?: WebFetcher;
-  repos?: ResearchRepositories;
-  runtime?: "live" | "deterministic";
-};
+export type AutoresearchChatDeps = { store: AutoresearchStore; runtime: RuntimeMode };
 
 function lastUserText(messages: UIMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -33,37 +26,8 @@ function lastUserText(messages: UIMessage[]): string {
   return "";
 }
 
-function detailText(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function formatEngineEvent(event: { type: string; ticketId: string; detail?: Record<string, unknown> }): string {
-  const detail = event.detail ?? {};
-  const roleLabel =
-    ({ literature: "文献检索", web: "网页取证", critic: "独立审查" } as Record<string, string>)[
-      detailText(detail.role)
-    ] ?? "研究任务";
-  switch (event.type) {
-    case "ticket.created":
-      return "开始研究。\n";
-    case "assignment.started":
-      return roleLabel + "开始。\n";
-    case "assignment.ended": {
-      const status = detail.status === "failed" ? "未完成" : "完成";
-      const count = typeof detail.evidenceCount === "number" ? `（${detail.evidenceCount} 条来源）` : "";
-      return roleLabel + status + count + "。\n";
-    }
-    case "research.followup":
-      return `第 ${typeof detail.round === "number" ? detail.round : ""} 轮，按缺口补查：${Array.isArray(detail.gaps) ? detail.gaps.join("；") : ""}\n`;
-    case "decision.recorded":
-      return detail.outcome === "verified" ? "审查通过。\n" : "证据未通过审查。\n";
-    default:
-      return `• ${event.type}\n`;
-  }
-}
-
 function conversationDelivery(ticket: ResearchTicket, runtime: "live" | "deterministic"): string {
-  if (runtime === "deterministic") return "本地预览已完成。检索和审查使用模拟执行器，本次没有获取外部证据。";
+  if (runtime === "deterministic") return "本地预览已通过 Eve 运行检索和独立审查，本次没有获取外部证据。";
   const critique = ticket.critiques.at(-1);
   const answer =
     ticket.status === "verified"
@@ -82,18 +46,15 @@ function conversationDelivery(ticket: ResearchTicket, runtime: "live" | "determi
   return [answer, sources.length ? "本次取得的来源\n\n" + sources.join("\n") : ""].filter(Boolean).join("\n\n");
 }
 
-/** 处理 AI SDK UI chat：问题进 ResearchEngine，实时推流进度 + 交付文本。 */
+/** 处理 AI SDK UI chat：问题进 Eve，实时推流进度 + 交付文本。 */
 export async function handleAutoresearchChat(
   request: Request,
-  deps: AutoresearchChatDeps = {},
+  deps: AutoresearchChatDeps,
   /** Elysia 已解析的 body；传入可避免 Request 流被二次消费。 */
   preParsedBody?: unknown,
-  conversational = false,
-  documents: ResearchDocument[] = [],
 ): Promise<Response> {
-  const runtime = deps.runtime ?? (process.env.LUUP_RUNTIME === "deterministic" ? "deterministic" : "live");
+  const runtime = deps.runtime;
   if (runtime === "live" && providerConfigStatus().credential === "absent") {
-    if (conversational) return new Response("请先在设置中连接模型，再开始真实研究。", { status: 503 });
     return Response.json(
       {
         error: "missing_model_credentials",
@@ -124,29 +85,32 @@ export async function handleAutoresearchChat(
     return Response.json({ error: "empty_question" }, { status: 422 });
   }
 
+  return researchResponse(request, deps, question);
+}
+
+export function researchResponse(
+  request: Request,
+  deps: AutoresearchChatDeps,
+  question: string,
+  documents?: ResearchDocument[],
+): Response {
+  const { runtime } = deps;
+  const conversational = documents !== undefined;
   const stream = createUIMessageStream({
     onError: (err) => (err instanceof Error ? err.message : "An error occurred."),
     execute: async ({ writer }) => {
       const reasoningId = "engine-progress";
       writer.write({ type: "start" });
       writer.write({ type: "reasoning-start", id: reasoningId });
-      const emit: EngineEmit = (event) => {
-        writer.write({
-          type: "reasoning-delta",
-          id: reasoningId,
-          delta: formatEngineEvent(event),
-        });
-      };
       try {
-        const engine = (deps.createEngine ?? createResearchRuntime)({
+        const { deliveryText, ticket } = await runEveResearch(question, {
+          store: deps.store,
           runtime,
           documents,
-          webFetcher: deps.webFetcher,
-          emit,
-          repos: deps.repos,
-        });
-        const { deliveryText, ticket } = await engine.runResearch(question, {
           abortSignal: request.signal,
+          onProgress(delta) {
+            writer.write({ type: "reasoning-delta", id: reasoningId, delta });
+          },
         });
         writer.write({ type: "reasoning-end", id: reasoningId });
         const textId = "engine-gated-delivery";
@@ -183,7 +147,7 @@ export async function handleAutoresearchChat(
           `reason: engine_error`,
           `detail: ${message.slice(0, 500)}`,
           "",
-          "ResearchEngine aborted before Decision. Forest hard gate rejected merge.",
+          "研究流程未产生通过审查的交付。",
         ].join("\n");
         writer.write({ type: "text-start", id: textId });
         writer.write({ type: "text-delta", id: textId, delta: delivery });

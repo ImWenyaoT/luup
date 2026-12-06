@@ -15,21 +15,13 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()!();
 });
 
-test("AutoresearchStore 读写 tickets / sessions / papers / mill_runs 并支持文件重启恢复", () => {
+test("AutoresearchStore 读写历史 tickets、papers，显式恢复中断的 Mill", () => {
   const dir = mkdtempSync(join(tmpdir(), "luup-ar-store-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "runtime", "luup.db");
 
   const store1 = new AutoresearchStore(dbPath);
   assert.equal(store1.isReady(), true);
-
-  store1.saveSession({
-    id: "sess_1",
-    role: "main",
-    parentSessionId: null,
-    createdAt: "2026-11-26T00:00:00.000Z",
-    events: [{ type: "user/message", text: "What is X?", at: "2026-11-26T00:00:01.000Z" }],
-  });
 
   const ticket: ResearchTicket = {
     id: "ticket_1",
@@ -87,12 +79,6 @@ test("AutoresearchStore 读写 tickets / sessions / papers / mill_runs 并支持
       persisted.prepare("SELECT delivery_text FROM tickets WHERE id = ?").get(ticket.id)?.delivery_text,
       ticket.deliveryText,
     );
-    assert.equal(
-      persisted
-        .prepare("SELECT json_extract(events_json, '$[0].text') AS text FROM sessions WHERE id = ?")
-        .get(ticket.mainSessionId)?.text,
-      ticket.question,
-    );
   } finally {
     persisted.close();
   }
@@ -101,6 +87,8 @@ test("AutoresearchStore 读写 tickets / sessions / papers / mill_runs 并支持
   assert.equal(store2.listPapers().length, 1);
   assert.equal(store2.getPaper("paper_1")?.bodyMarkdown, "# Paper One\n\nBody.");
 
+  assert.equal(store2.latestMillSnapshot()?.status, "running");
+  store2.reconcileInterruptedMills();
   const restoredMill = store2.latestMillSnapshot();
   assert.equal(restoredMill?.status, "stopped");
   assert.equal(restoredMill?.currentActivity, null);
@@ -117,4 +105,36 @@ test("AutoresearchStore 读写 tickets / sessions / papers / mill_runs 并支持
   assert.equal(store2.deletePaper("paper_1"), true);
   assert.equal(store2.deletePaper("paper_1"), false);
   assert.equal(store2.listPapers().length, 0);
+});
+
+test("Eve 工具重放使用同一张权威票据，跨连接读取附件，终态清理并阻止迟到执行", () => {
+  const dir = mkdtempSync(join(tmpdir(), "luup-eve-sources-"));
+  const filename = join(dir, "db");
+  const api = new AutoresearchStore(filename);
+  const worker = new AutoresearchStore(filename);
+  cleanups.push(() => {
+    worker.close();
+    api.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const documents = [{ name: "note.md", pages: ["a page"] }];
+  const ticket = api.createResearchTicket("root", "original question", documents);
+  assert.equal(worker.claimResearchWorkflow("root", "first", "injected", false).question, "original question");
+  assert.equal(worker.claimResearchWorkflow("root", "first", "changed", false).id, ticket.id);
+  assert.deepEqual(worker.getResearchDocuments(ticket.id), documents);
+  assert.throws(() => worker.claimResearchWorkflow("root", "second", "question", false), /No unclaimed/);
+  assert.throws(() => worker.claimResearchWorkflow("unknown", "first", "question", false), /No unclaimed/);
+  api.abortResearchTicket(ticket.id);
+  assert.deepEqual(worker.getResearchDocuments(ticket.id), []);
+  assert.equal(
+    worker.updateResearchTicket(ticket.id, (t) => {
+      t.status = "verified";
+    }).status,
+    "failed",
+  );
+  assert.throws(() => worker.bindResearchAssignment("root", "first", "child", "web"), /Inactive/);
+  assert.equal(api.getResearchByCall("other", "first"), null);
+  const cli = api.claimResearchWorkflow("terminal", "first", "one", true);
+  assert.equal(worker.claimResearchWorkflow("terminal", "first", "different", true).id, cli.id);
+  assert.notEqual(api.claimResearchWorkflow("terminal", "second", "two", true).id, cli.id);
 });

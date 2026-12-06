@@ -5,14 +5,14 @@
   "description": "Luup TypeScript API and research agent.",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/main.ts --preview",
-    "dev:live": "tsx watch src/main.ts --live",
+    "dev": "eve build && tsx watch src/main.ts --preview",
+    "dev:live": "eve build && tsx watch src/main.ts --live",
     "start": "tsx src/main.ts",
     "build:bundle": "node scripts/bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage && tsx test/coverage-gate.ts",
-    "build": "pnpm run build:bundle",
+    "build": "pnpm run build:agent && pnpm run build:bundle",
     "dev:agent": "eve dev --no-default-extensions",
     "build:agent": "eve build"
   },

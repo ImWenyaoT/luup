@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, onTestFinished, test } from "vitest";
+import { afterEach, beforeEach, onTestFinished, test, vi } from "vitest";
 
+import * as eve from "../src/autoresearch/eve-client.ts";
 import { AutoresearchStore } from "../src/autoresearch/store/sqlite.ts";
 import { clearProviderOverride, configureProviderStore } from "../src/seams/providers.ts";
 import { createApp } from "../src/server.ts";
@@ -240,7 +241,21 @@ test("本机开发服务能切换运行模式，后续聊天使用选中的模�
     });
   assert.equal((await chat()).status, 503);
   assert.equal((await (await setMode("deterministic")).json()).runtime, "deterministic");
-  assert.match(await (await chat()).text(), /本地预览已收到/);
+  const send = vi.spyOn(eve, "sendEveTurn").mockResolvedValue({
+    status: "completed",
+    outcome: "handled",
+    sessionEnded: false,
+    sessionId: "preview",
+    deliveryId: "turn",
+    interactions: [],
+    reply: "通过 Eve 回复",
+    data: undefined,
+  });
+  onTestFinished(() => {
+    send.mockRestore();
+  });
+  assert.match(await (await chat()).text(), /通过 Eve 回复/);
+  assert.equal(send.mock.calls[0]?.[1].mode, "deterministic");
 });
 
 test("文档上传接口只解析一次 multipart，保留物理分页，拒绝同次上传多个文件", async () => {
