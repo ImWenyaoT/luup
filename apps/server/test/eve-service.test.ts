@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { access, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -69,15 +70,18 @@ test("Eve 意外退出时通知 API，持久化工作流目录保留", async () 
   vi.stubEnv("LUUP_DATABASE", database);
   vi.stubEnv("LUUP_EVE_URL", "");
   vi.stubEnv("LUUP_EVE_TOKEN", "");
-  const stopped = Promise.withResolvers<void>();
-  const service = await startEveService(api, pathToFileURL(api), stopped.resolve);
+  const events = new EventEmitter();
+  const stopped = once(events, "stopped");
+  const service = await startEveService(api, pathToFileURL(api), () => {
+    events.emit("stopped");
+  });
   try {
     const res = await fetch(process.env.LUUP_EVE_URL!, {
       headers: { authorization: "Bearer " + process.env.LUUP_EVE_TOKEN },
     });
     const { pid } = (await res.json()) as { pid: number };
     process.kill(pid, "SIGTERM");
-    await stopped.promise;
+    await stopped;
   } finally {
     await service.stop();
   }
