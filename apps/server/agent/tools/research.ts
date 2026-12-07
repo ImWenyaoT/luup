@@ -51,22 +51,19 @@ export const research = defineWorkflowTool({
         if (reviewInput.kind === "failed") throw new Error(reviewInput.error);
         const response = await ctx
           .agent("critic")
-          .send<CritiqueResult>(
-            assignmentMessage(reviewInput.assignmentId, reviewInput.prompt),
-            {
-              signal: ctx.abortSignal,
-              outputSchema: {
-                type: "object",
-                additionalProperties: false,
-                required: ["verdict", "rationale", "gaps"],
-                properties: {
-                  verdict: { type: "string", enum: ["supports", "contradicts", "insufficient"] },
-                  rationale: { type: "string", minLength: 1 },
-                  gaps: { type: "array", items: { type: "string" } },
-                },
+          .send<CritiqueResult>(assignmentMessage(reviewInput.assignmentId, reviewInput.prompt), {
+            signal: ctx.abortSignal,
+            outputSchema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["verdict", "rationale", "gaps"],
+              properties: {
+                verdict: { type: "string", enum: ["supports", "contradicts", "insufficient"] },
+                rationale: { type: "string", minLength: 1 },
+                gaps: { type: "array", items: { type: "string" } },
               },
             },
-          );
+          });
         const review = await response.result();
         ctx.abortSignal.throwIfAborted();
         if (review.status !== "completed" || !review.data)
