@@ -21,13 +21,14 @@
     "@ai-sdk/mcp": "^2.0.104",
     "@ai-sdk/openai": "^4.0.122",
     "@ai-sdk/openai-compatible": "^3.0.94",
-    "@hono/node-server": "^2.1.1",
+    "@hono/node-server": "^2.1.6",
     "ai": "^7.0.181",
     "elysia": "^1.4.30",
     "eve": "1.6.1",
-    "fast-xml-parser": "^5.11.1",
+    "fast-xml-parser": "^5.12.1",
+    "hono": "^4.13.16",
     "unpdf": "^2.2.2",
-    "zod": "^4.5.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
