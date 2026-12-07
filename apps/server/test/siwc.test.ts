@@ -17,7 +17,12 @@ import {
   startSiwcLogin,
   type SiwcSession,
 } from "../src/seams/siwc.ts";
-import { clearProviderOverride, createLanguageModel, providerConfigStatus } from "../src/seams/providers.ts";
+import {
+  clearProviderOverride,
+  configureProviderStore,
+  createLanguageModel,
+  providerConfigStatus,
+} from "../src/seams/providers.ts";
 
 let dir: string;
 let credentialPath: string;
@@ -25,6 +30,7 @@ let hostIdPath: string;
 
 beforeEach(() => {
   resetSiwcRuntimeState();
+  configureProviderStore({ path: null });
   clearProviderOverride();
   delete process.env.OPENAI_API_KEY;
   delete process.env.DEEPSEEK_API_KEY;
@@ -37,6 +43,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetSiwcRuntimeState();
+  configureProviderStore({ path: null });
   clearProviderOverride();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -350,4 +357,19 @@ test("providers：SIWC → credential=siwc；DeepSeek 环境变量仍独立", ()
   process.env.LUUP_PROVIDER = "openai";
   assert.equal(providerConfigStatus().provider, "openai");
   assert.equal(providerConfigStatus().credential, "siwc");
+});
+
+test("刷新遇到临时故障保留会话，重试时不会覆盖另一进程完成的新登录", async () => {
+  writeSession({ accessToken: "expired", refreshToken: "r1", expiresAt: Date.now() - 1 });
+  configureSiwc({ fetch: async () => new Response("offline", { status: 503 }) });
+  assert.equal(await resolveSiwcAccessToken(), null);
+  assert.equal(siwcStatus().signed_in, true);
+  configureSiwc({
+    fetch: async () => {
+      writeSession({ accessToken: "new-login", refreshToken: "other", expiresAt: Date.now() + 3600000 });
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    },
+  });
+  assert.equal(await resolveSiwcAccessToken(), null);
+  assert.equal(await resolveSiwcAccessToken(), "new-login");
 });

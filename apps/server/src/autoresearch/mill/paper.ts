@@ -1,10 +1,11 @@
 import { newId, nowIso, type ResearchTicket } from "../domain.ts";
 import type { PaperDraft } from "./types.ts";
 
-/** 从 verified Ticket 铸 Paper 草稿（产量单元；质量门另开）。 */
+/** 从 verified Ticket 铸结构化 Paper 草稿。 */
 export function mintPaperDraft(ticket: ResearchTicket, clock: () => Date = () => new Date()): PaperDraft {
   const title = deriveTitle(ticket.question, ticket.deliveryText ?? "");
   const abstract = (ticket.deliveryText ?? "").slice(0, 600).trim() || ticket.question;
+  const followUps = extractFollowUps(ticket.deliveryText ?? "", 3);
   const sections = [
     `# ${title}`,
     "",
@@ -14,35 +15,36 @@ export function mintPaperDraft(ticket: ResearchTicket, clock: () => Date = () =>
     "",
     abstract,
     "",
-    "## Research question",
+    "## Research Question",
     "",
     ticket.question,
     "",
-    "## Evidence",
+    "## Frozen Evidence",
     "",
     ...(ticket.evidence.length === 0
       ? ["_(no frozen evidence)_"]
       : ticket.evidence.map(
           (e) =>
-            `- **${e.evidenceId}** [${e.source}] ${e.title}\n  - locator: ${e.locator}\n  - ${e.summary.slice(0, 400)}`,
+            `- **${e.evidenceId}** [${e.source}] ${e.title}\n  - locator: \`${e.locator}\`${e.url ? ` (${e.url})` : ""}\n  - ${e.summary.slice(0, 400)}`,
         )),
     "",
-    "## Critiques",
+    "## Worker Findings",
+    "",
+    ticket.deliveryText ?? "",
+    "",
+    "## Independent Critique & Limitations",
     "",
     ...(ticket.critiques.length === 0
       ? ["_(none)_"]
-      : ticket.critiques.map((c) => `- **${c.verdict}**: ${c.rationale.slice(0, 500)}`)),
+      : ticket.critiques.map((c) => {
+          const gapLines = c.gaps.length > 0 ? `\n  - gaps: ${c.gaps.join("; ")}` : "";
+          return `- **${c.verdict}**: ${c.rationale.slice(0, 800)}${gapLines}`;
+        })),
     "",
-    "## Worker reports",
+    "## Host Decision",
     "",
-    ...ticket.assignments.map((a) => {
-      const summary = a.report?.summary?.slice(0, 2000) ?? "(no report)";
-      return `### ${a.role}\n\n${summary}`;
-    }),
-    "",
-    "## Host decision",
-    "",
-    ticket.decisions.map((d) => `- ${d.outcome}: ${d.reason}`).join("\n") || "_(none)_",
+    ticket.decisions.map((d) => `- \`${d.outcome}\`: ${d.reason}`).join("\n") || "_(none)_",
+    ...(followUps.length > 0 ? ["", "## Proposed Follow-ups", "", ...followUps.map((q) => `- ${q}`)] : []),
   ];
   return {
     id: newId("paper"),
@@ -62,14 +64,21 @@ function deriveTitle(question: string, delivery: string): string {
   return q.length > 100 ? `${q.slice(0, 97)}...` : q || "Untitled draft";
 }
 
-/** 从交付文本粗抽 follow-up 问题（确定性启发式；模型生成另开）。 */
+/** 从交付文本提取 follow-up 问题（支持 Follow-ups 区块与带 ? 列表行）。 */
 export function extractFollowUps(deliveryText: string, limit = 2): string[] {
   const out: string[] = [];
+  let inFollowSection = false;
   for (const line of deliveryText.split(/\n+/)) {
     const trimmed = line.trim();
+    if (/^#{1,6}\s*follow[- ]?ups?/i.test(trimmed) || /^follow[- ]?ups?\s*:/i.test(trimmed)) {
+      inFollowSection = true;
+    } else if (/^#{1,6}\s+/.test(trimmed)) {
+      inFollowSection = false;
+    }
     const m =
       trimmed.match(/^(?:[-*•]|\d+[.)])\s*(?:follow[- ]?ups?:?\s*)?(.+\?)\s*$/i) ??
-      trimmed.match(/^follow[- ]?ups?:?\s*(.+\?)\s*$/i);
+      trimmed.match(/^follow[- ]?ups?:?\s*(.+\?)\s*$/i) ??
+      (inFollowSection ? trimmed.match(/^[-*•]?\s*(.+\?)\s*$/) : null);
     if (m?.[1]) {
       const q = m[1].trim();
       if (q.length >= 12 && !out.includes(q)) out.push(q);

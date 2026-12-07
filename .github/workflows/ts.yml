@@ -37,6 +37,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: CI Gate
         run: pnpm run ci
+      - name: Exercise Eve research through the product API
+        run: node --test apps/server/test/eve-product.e2e.mjs
       # 覆盖率门失败时便于对照 lcov；前置门（typecheck/lint/…）失败时目录可能不存在。
       - name: Upload coverage reports
         if: ${{ failure() }}

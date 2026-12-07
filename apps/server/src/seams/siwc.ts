@@ -256,6 +256,8 @@ function parseTokenResponse(body: Record<string, unknown>): {
   };
 }
 
+class InvalidGrantError extends Error {}
+
 async function postToken(fields: Record<string, string | undefined>): Promise<Record<string, unknown>> {
   const response = await fetchImpl()(SIWC_TOKEN_URL, {
     method: "POST",
@@ -278,6 +280,7 @@ async function postToken(fields: Record<string, string | undefined>): Promise<Re
       typeof (body as { error?: unknown }).error === "string"
         ? (body as { error: string }).error
         : `http_${response.status}`;
+    if (err === "invalid_grant" && response.status === 400) throw new InvalidGrantError("SIWC grant expired");
     throw new Error(`SIWC token endpoint failed: ${err}`);
   }
   return body as Record<string, unknown>;
@@ -434,6 +437,15 @@ async function refreshSession(session: SiwcSession): Promise<string | null> {
     return null;
   }
   const epochAtStart = sessionEpoch;
+  const stillCurrent = () => {
+    const current = readSession();
+    return (
+      sessionEpoch === epochAtStart &&
+      current?.refreshToken === session.refreshToken &&
+      current?.accessToken === session.accessToken &&
+      current?.clientId === session.clientId
+    );
+  };
   try {
     const body = await postToken({
       grant_type: "refresh_token",
@@ -441,10 +453,6 @@ async function refreshSession(session: SiwcSession): Promise<string | null> {
       refresh_token: session.refreshToken,
       resource: SIWC_RESOURCE,
     });
-    if (epochAtStart !== sessionEpoch || !readSession()) {
-      // 等待 HTTP 期间已 logout：不落盘、不恢复 signed_in。
-      return null;
-    }
     const tokens = parseTokenResponse(body);
     const at = nowMs();
     const next: SiwcSession = {
@@ -459,11 +467,13 @@ async function refreshSession(session: SiwcSession): Promise<string | null> {
       subject: subjectFromIdToken(tokens.idToken) ?? session.subject,
       savedAt: new Date(at).toISOString(),
     };
-    if (epochAtStart !== sessionEpoch || !readSession()) return null;
+    if (!stillCurrent()) return null;
     writeSession(next);
     return next.accessToken;
-  } catch {
-    if (epochAtStart === sessionEpoch) logoutSiwc();
+  } catch (error) {
+    if (!stillCurrent()) return null;
+    if (error instanceof InvalidGrantError) logoutSiwc();
+    else if (session.expiresAt > nowMs()) return session.accessToken;
     return null;
   }
 }
@@ -475,10 +485,13 @@ export async function resolveSiwcAccessToken(): Promise<string | null> {
   const at = nowMs();
   if (!needsRefresh(session, at)) return session.accessToken;
   if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = refreshSession(session).finally(() => {
-    refreshInFlight = null;
-  });
-  return refreshInFlight;
+  const pending = refreshSession(session);
+  refreshInFlight = pending;
+  try {
+    return await pending;
+  } finally {
+    if (refreshInFlight === pending) refreshInFlight = null;
+  }
 }
 
 /**
@@ -507,9 +520,14 @@ export async function startSiwcLogin(opts?: {
   cancelGate.catch(() => {});
 
   let listener: LoopbackListener | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const closeListener = () => {
+    listener?.close();
+    listener = null;
+  };
   const cancel = () => {
     cancelled = true;
-    listener?.close();
+    closeListener();
     rejectCancel?.(new SiwcLoginCancelledError());
   };
 
@@ -524,13 +542,13 @@ export async function startSiwcLogin(opts?: {
 
     listener = deps.startLoopback ? await deps.startLoopback(state) : await startRealLoopback(state);
     if (cancelled) {
-      listener.close();
+      closeListener();
       throw new SiwcLoginCancelledError();
     }
 
     const redirectUri = listener.redirectUri;
     if (!redirectUri.startsWith("http://127.0.0.1:")) {
-      listener.close();
+      closeListener();
       throw new Error("SIWC redirect_uri must use http://127.0.0.1 (not localhost)");
     }
 
@@ -550,7 +568,6 @@ export async function startSiwcLogin(opts?: {
     await open(authorizeUrl);
     if (cancelled) throw new SiwcLoginCancelledError();
 
-    let timer: ReturnType<typeof setTimeout> | null = null;
     const callback = await Promise.race([
       listener.result,
       cancelGate,
@@ -558,8 +575,8 @@ export async function startSiwcLogin(opts?: {
         timer = setTimeout(() => resolve({ timeout: true }), OAUTH_CALLBACK_TIMEOUT_MS);
       }),
     ]);
-    if (timer) clearTimeout(timer);
-    listener.close();
+    clearTimeout(timer);
+    closeListener();
     if (cancelled) throw new SiwcLoginCancelledError();
     if (!callback || ("timeout" in callback && callback.timeout)) {
       throw new Error("SIWC login timed out waiting for callback");
@@ -615,6 +632,8 @@ export async function startSiwcLogin(opts?: {
   try {
     return await done;
   } finally {
+    clearTimeout(timer);
+    closeListener();
     if (loginInFlight?.done === done) loginInFlight = null;
   }
 }

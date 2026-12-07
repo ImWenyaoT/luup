@@ -1,5 +1,7 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 import { newId, nowIso } from "../domain.ts";
-import type { ResearchEngine, RunResearchResult } from "../runtime.ts";
+import type { ResearchRunner, RunResearchResult } from "../eve-client.ts";
 import { extractFollowUps, mintPaperDraft } from "./paper.ts";
 import type { PaperStore } from "./paper-store.ts";
 import type {
@@ -12,12 +14,8 @@ import type {
   StartMillInput,
 } from "./types.ts";
 
-export type MillEnginePort = {
-  runResearch: ResearchEngine["runResearch"];
-};
-
 export type ResearchMillOptions = {
-  engine: MillEnginePort;
+  runResearch: ResearchRunner;
   clock?: () => Date;
   /** 两张 Ticket 之间的间隔（ms）；测试可 0。 */
   tickDelayMs?: number;
@@ -26,12 +24,16 @@ export type ResearchMillOptions = {
   paperStore?: PaperStore;
 };
 
+function normalizeQuestionKey(question: string): string {
+  return question.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
 /**
  * ResearchMill：连续开 Ticket → 铸 Paper → 产量门。
  * 宿主环，不是模型自循环（ADR-0016）。
  */
 export class ResearchMill {
-  readonly #engine: MillEnginePort;
+  readonly #runResearch: ResearchRunner;
   readonly #clock: () => Date;
   readonly #tickDelayMs: number;
   readonly #onUpdate?: (snapshot: MillSnapshot) => void;
@@ -41,7 +43,7 @@ export class ResearchMill {
   #loop: Promise<void> | null = null;
 
   constructor(options: ResearchMillOptions) {
-    this.#engine = options.engine;
+    this.#runResearch = options.runResearch;
     this.#clock = options.clock ?? (() => new Date());
     this.#tickDelayMs = options.tickDelayMs ?? 0;
     this.#onUpdate = options.onUpdate;
@@ -62,14 +64,19 @@ export class ResearchMill {
     const seeds = input.seedQuestions.map((q) => q.trim()).filter(Boolean);
     if (!topic) throw new Error("empty_topic");
     if (seeds.length === 0) throw new Error("empty_seeds");
-    if (input.targetPapers < 1) throw new Error("invalid_target_papers");
-    if (input.maxTickets < 1) throw new Error("invalid_max_tickets");
+    if (!Number.isSafeInteger(input.targetPapers) || input.targetPapers < 1) throw new Error("invalid_target_papers");
+    if (!Number.isSafeInteger(input.maxTickets) || input.maxTickets < 1) throw new Error("invalid_max_tickets");
 
     const at = nowIso(this.#clock);
-    const agenda: ResearchAgenda = {
-      topic,
-      items: seeds.map((question) => makeAgendaItem(question, "seed", at)),
-    };
+    const seen = new Set<string>();
+    const items: AgendaItem[] = [];
+    for (const question of seeds) {
+      const key = normalizeQuestionKey(question);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(makeAgendaItem(question, "seed", at));
+    }
+    const agenda: ResearchAgenda = { topic, items };
     this.#abort = new AbortController();
     this.#snapshot = {
       id: newId("mill"),
@@ -84,6 +91,7 @@ export class ResearchMill {
       },
       maxTickets: input.maxTickets,
       ticketsStarted: 0,
+      currentActivity: "Initializing campaign…",
       createdAt: at,
       updatedAt: at,
       finishedAt: null,
@@ -131,18 +139,20 @@ export class ResearchMill {
         }
         const next = this.#takeNextAgendaItem();
         if (!next) {
-          // 议程空且未达产量 → 用 topic 再开一问（永动机保底），计入 follow_up
-          const refill = `Continue research on: ${this.#snapshot.agenda.topic}. Propose the next concrete experiment or claim to verify.`;
-          this.#snapshot.agenda.items.push(makeAgendaItem(refill, "follow_up", nowIso(this.#clock)));
-          this.#touch();
+          const refill = `Continue research on: ${this.#snapshot.agenda.topic}. Propose the next concrete experiment or claim to verify (ticket ${this.#snapshot.ticketsStarted + 1}).`;
+          if (!this.#enqueueAgenda(refill, "follow_up")) {
+            this.#finish("exhausted");
+            return;
+          }
           continue;
         }
 
         this.#snapshot.ticketsStarted += 1;
+        this.#snapshot.currentActivity = `Ticket ${this.#snapshot.ticketsStarted}/${this.#snapshot.maxTickets}: ${next.question.slice(0, 80)}`;
         this.#touch();
         let result: RunResearchResult;
         try {
-          result = await this.#engine.runResearch(next.question, { abortSignal: signal });
+          result = await this.#runResearch(next.question, { abortSignal: signal });
         } catch (error) {
           if (signal.aborted) {
             this.#finish("stopped");
@@ -160,6 +170,7 @@ export class ResearchMill {
           continue;
         }
 
+        if (signal.aborted) break;
         const verified = result.ticket.status === "verified";
         let paper: PaperDraft | null = null;
         if (verified) {
@@ -168,18 +179,13 @@ export class ResearchMill {
           this.#snapshot.papers.push(paper);
           this.#snapshot.quantity.papersProduced = this.#snapshot.papers.length;
           this.#snapshot.quantity.ok = this.#snapshot.quantity.papersProduced >= this.#snapshot.quantity.targetPapers;
-          for (const follow of extractFollowUps(result.deliveryText)) {
-            this.#snapshot.agenda.items.push(makeAgendaItem(follow, "follow_up", nowIso(this.#clock)));
+          const followUps = extractFollowUps(result.deliveryText);
+          let added = 0;
+          for (const follow of followUps) {
+            if (this.#enqueueAgenda(follow, "follow_up")) added += 1;
           }
-          // 保底：每篇 verified 至少再塞一条续研，避免议程枯竭
-          if (extractFollowUps(result.deliveryText).length === 0) {
-            this.#snapshot.agenda.items.push(
-              makeAgendaItem(
-                `What is the strongest next experiment after: ${result.ticket.question}`,
-                "follow_up",
-                nowIso(this.#clock),
-              ),
-            );
+          if (added === 0) {
+            this.#enqueueAgenda(`What is the strongest next experiment after: ${result.ticket.question}`, "follow_up");
           }
         }
 
@@ -198,7 +204,7 @@ export class ResearchMill {
         }
         if (this.#tickDelayMs > 0) {
           try {
-            await delay(this.#tickDelayMs, signal);
+            await delay(this.#tickDelayMs, undefined, { signal });
           } catch {
             this.#finish("stopped");
             return;
@@ -216,6 +222,17 @@ export class ResearchMill {
     }
   }
 
+  #enqueueAgenda(question: string, source: AgendaItem["source"]): boolean {
+    const key = normalizeQuestionKey(question);
+    if (!key) return false;
+    if (this.#snapshot.agenda.items.some((item) => normalizeQuestionKey(item.question) === key)) {
+      return false;
+    }
+    this.#snapshot.agenda.items.push(makeAgendaItem(question.trim(), source, nowIso(this.#clock)));
+    this.#touch();
+    return true;
+  }
+
   #takeNextAgendaItem(): AgendaItem | null {
     const item = this.#snapshot.agenda.items.find((i) => i.consumedAt === null);
     if (!item) return null;
@@ -231,10 +248,10 @@ export class ResearchMill {
 
   #finish(status: Exclude<MillStatus, "idle" | "running">): void {
     this.#snapshot.status = status;
+    this.#snapshot.currentActivity = null;
     this.#snapshot.finishedAt = nowIso(this.#clock);
     this.#snapshot.quantity.ok = this.#snapshot.quantity.papersProduced >= this.#snapshot.quantity.targetPapers;
     if (status === "completed" && !this.#snapshot.quantity.ok) {
-      // 不变量：completed 必须过产量门
       this.#snapshot.status = "exhausted";
     }
     this.#touch();
@@ -271,24 +288,10 @@ function emptySnapshot(clock: () => Date): MillSnapshot {
     quantity: { targetPapers: 0, papersProduced: 0, ok: false },
     maxTickets: 0,
     ticketsStarted: 0,
+    currentActivity: null,
     createdAt: at,
     updatedAt: at,
     finishedAt: null,
     lastError: null,
   };
-}
-
-function delay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-      return;
-    }
-    const t = setTimeout(resolve, ms);
-    const onAbort = () => {
-      clearTimeout(t);
-      reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

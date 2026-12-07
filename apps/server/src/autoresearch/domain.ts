@@ -32,6 +32,8 @@ export type Assignment = {
   role: Exclude<ResearchRole, "main">;
   status: AssignmentStatus;
   sessionId: string;
+  round?: number;
+  gaps?: string[];
   report: WorkerReport | null;
   error: string | null;
   startedAt: string | null;
@@ -59,5 +61,29 @@ export function nowIso(clock: () => Date = () => new Date()): string {
 }
 
 export function newId(prefix: string): string {
-  return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+/** Only publish reports whose source citations resolve to frozen tool evidence. */
+export function groundedDrafts(ticket: ResearchTicket, round: number) {
+  const knownIds = new Set(ticket.evidence.map((hit) => hit.evidenceId));
+  return ticket.assignments.flatMap((assignment) => {
+    const report = assignment.report;
+    if (
+      (assignment.round ?? 1) !== round ||
+      assignment.role === "critic" ||
+      assignment.status !== "completed" ||
+      !report
+    )
+      return [];
+    const citations = [...report.summary.matchAll(/\[([^[\]\n]+)\](\()?/g)].flatMap((match) => {
+      const ids = match[1]!.trim().split(/[,，;\s]+/);
+      const namesSource = ids.some(
+        (id) => knownIds.has(id) || /^(?:r\d+_)?(?:doc|arxiv|crossref|web|mcp|lit)_/i.test(id),
+      );
+      const bareIdentifier = !match[2] && ids.length === 1 && /^[A-Za-z][\w-]+$/.test(ids[0]!);
+      return namesSource || bareIdentifier ? ids : [];
+    });
+    return citations.length && citations.every((id) => knownIds.has(id)) ? [report] : [];
+  });
 }

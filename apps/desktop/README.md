@@ -1,16 +1,16 @@
 # @luup/desktop
 
-Luup Autoresearch 的 Electron 壳（ADR-0014）。窗口加载 Next Web，本机监督 API（与可选 Web）进程。
+Luup Autoresearch 的 Electron 壳（ADR-0014）。窗口加载与浏览器相同的 Next Web。Luup API 在本机私有端口启动 Eve，并在退出时关闭它。
 
 ## 开发
 
-先装依赖（仓库根）：
+开发机需要 Node（版本见 `.nvmrc`）和 pnpm。在仓库根安装依赖：
 
 ```sh
 pnpm install
 ```
 
-一键（壳会拉起 API + Web，默认确定性 runtime）：
+启动桌面开发窗口时，Electron 会拉起 TypeScript API 和 Next.js，默认使用确定性预览。
 
 ```sh
 pnpm run dev:desktop
@@ -28,7 +28,7 @@ Live 模型：
 LUUP_RUNTIME=live pnpm run dev:desktop
 ```
 
-默认入口：`http://127.0.0.1:3000/autoresearch`。
+默认入口：`http://127.0.0.1:3000/`。
 
 ## 安全
 
@@ -38,4 +38,4 @@ LUUP_RUNTIME=live pnpm run dev:desktop
 
 ## 打包
 
-`pnpm --filter @luup/desktop pack:dir` 产出未签名目录包（里程碑：完整安装器与离线资源捆绑另开）。
+仓库根的 `pnpm build:desktop` 将 Eve 的 Nitro 服务、Luup API 和静态前端一起打入安装包。桌面版将研究数据库和 Eve 工作流存放在应用用户数据目录的 `runtime/` 下。

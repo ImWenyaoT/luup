@@ -78,6 +78,9 @@ describe("ApiProvider / useApiClient", () => {
       put: async () => {
         throw new Error("unused");
       },
+      del: async () => {
+        throw new Error("unused");
+      },
     };
 
     function Probe() {

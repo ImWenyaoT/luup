@@ -1,64 +1,51 @@
-import { createUIMessageStream, createUIMessageStreamResponse, type LanguageModel, type UIMessage } from "ai";
-import { MockLanguageModelV4 } from "ai/test";
+import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 
-import { createLanguageModel, providerConfigStatus } from "../seams/providers.ts";
-import { createDeterministicWorkerExecutor } from "./executor/deterministic.ts";
-import { createResearchRuntime, type RunResearchResult } from "./runtime.ts";
-import type { BrowserRunner } from "./tools/browser.ts";
+import { z } from "zod";
 
-const DET_USAGE = {
-  inputTokens: { total: 0, noCache: 0, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 0, text: 0, reasoning: undefined },
-};
+import { providerConfigStatus } from "../seams/providers.ts";
+import type { ResearchDocument } from "./tools/documents.ts";
+import type { ResearchTicket } from "./domain.ts";
+import { runEveResearch, type RuntimeMode } from "./eve-client.ts";
+import type { AutoresearchStore } from "./store/sqlite.ts";
 
-/** deterministic 路径不碰真实模型；端口仍要一个 LanguageModel 占位。 */
-function stubDeterministicModel(): LanguageModel {
-  return new MockLanguageModelV4({
-    doGenerate: {
-      content: [{ type: "text", text: "[deterministic stub]" }],
-      finishReason: { unified: "stop", raw: undefined },
-      usage: DET_USAGE,
-      warnings: [],
-    },
+export type AutoresearchChatDeps = { store: AutoresearchStore; runtime: RuntimeMode };
+
+const legacyMessages = z.array(
+  z.object({
+    role: z.string(),
+    parts: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
+  }),
+);
+
+function conversationDelivery(ticket: ResearchTicket, runtime: "live" | "deterministic"): string {
+  if (runtime === "deterministic") return "本地预览已通过 Eve 运行检索和独立审查，本次没有获取外部证据。";
+  const critique = ticket.critiques.at(-1);
+  const answer =
+    ticket.status === "verified"
+      ? ticket.deliveryText?.replace(/\n+---\n\[host-gate\] verified[^\n]*$/, "")
+      : [
+          "目前的证据还不足以交付结论。",
+          critique?.rationale,
+          critique?.gaps.length ? "你也可以选择下面的缺口，单独深入研究。" : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+  const sources = ticket.evidence.map((hit) => {
+    const source = hit.url ? URL.parse(hit.url) : null;
+    const url = source?.protocol === "http:" || source?.protocol === "https:" ? source.href : "";
+    return "- " + hit.evidenceId + " · " + hit.title + (url ? " <" + url.replace(/>/g, "%3E") + ">" : "");
   });
+  return [answer, sources.length ? "本次取得的来源\n\n" + sources.join("\n") : ""].filter(Boolean).join("\n\n");
 }
 
-export type AutoresearchChatDeps = {
-  /** 测试注入：跳过 live provider / 控制 Engine。 */
-  createEngine?: (input: { model: LanguageModel; browserRunner?: BrowserRunner }) => {
-    runResearch: (question: string, options?: { abortSignal?: AbortSignal }) => Promise<RunResearchResult>;
-  };
-  resolveModel?: typeof createLanguageModel;
-  browserRunner?: BrowserRunner;
-  runtime?: "live" | "deterministic";
-};
-
-function lastUserText(messages: UIMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (!message || message.role !== "user") continue;
-    const parts = message.parts ?? [];
-    const text = parts
-      .filter(
-        (p): p is { type: "text"; text: string } =>
-          p.type === "text" && typeof (p as { text?: unknown }).text === "string",
-      )
-      .map((p) => p.text)
-      .join("\n")
-      .trim();
-    if (text) return text;
-  }
-  return "";
-}
-
-/** 处理 AI SDK UI chat：问题进 ResearchEngine；交付只认 Decision（ADR-0015）。 */
+/** 处理 AI SDK UI chat：问题进 Eve，实时推流进度 + 交付文本。 */
 export async function handleAutoresearchChat(
   request: Request,
-  deps: AutoresearchChatDeps = {},
+  deps: AutoresearchChatDeps,
   /** Elysia 已解析的 body；传入可避免 Request 流被二次消费。 */
   preParsedBody?: unknown,
 ): Promise<Response> {
-  const runtime = deps.runtime ?? (process.env.LUUP_RUNTIME === "deterministic" ? "deterministic" : "live");
+  const runtime = deps.runtime;
   if (runtime === "live" && providerConfigStatus().credential === "absent") {
     return Response.json(
       {
@@ -85,39 +72,76 @@ export async function handleAutoresearchChat(
     return Response.json({ error: "messages_required" }, { status: 422 });
   }
 
-  const question = lastUserText(messages as UIMessage[]);
+  const parsed = legacyMessages.safeParse(messages);
+  if (!parsed.success) return Response.json({ error: "invalid_messages" }, { status: 422 });
+  // The compatibility route accepts a trailing non-user message and uses the last nonempty question.
+  const question = parsed.data
+    .findLast(
+      (message) => message.role === "user" && message.parts?.some((part) => part.type === "text" && part.text?.trim()),
+    )
+    ?.parts?.filter((part) => part.type === "text")
+    .map((part) => part.text ?? "")
+    .join("\n")
+    .trim();
   if (!question) {
     return Response.json({ error: "empty_question" }, { status: 422 });
   }
 
-  const resolveModel =
-    deps.resolveModel ?? (runtime === "deterministic" ? stubDeterministicModel : createLanguageModel);
-  const model = resolveModel();
-  const buildEngine =
-    deps.createEngine ??
-    ((input: { model: LanguageModel; browserRunner?: BrowserRunner }) =>
-      createResearchRuntime({
-        model: input.model,
-        browserRunner: input.browserRunner,
-        ...(runtime === "deterministic" ? { ports: { executor: createDeterministicWorkerExecutor() } } : {}),
-      }));
-  const engine = buildEngine({ model, browserRunner: deps.browserRunner });
+  return researchResponse(request, deps, question);
+}
 
+export function researchResponse(
+  request: Request,
+  deps: AutoresearchChatDeps,
+  question: string,
+  documents?: ResearchDocument[],
+): Response {
+  const { runtime } = deps;
+  const conversational = documents !== undefined;
   const stream = createUIMessageStream({
+    onError: (err) => (err instanceof Error ? err.message : "An error occurred."),
     execute: async ({ writer }) => {
+      const reasoningId = "engine-progress";
       writer.write({ type: "start" });
+      writer.write({ type: "reasoning-start", id: reasoningId });
       try {
-        const { deliveryText, ticket } = await engine.runResearch(question, {
+        const { deliveryText, ticket } = await runEveResearch(question, {
+          store: deps.store,
+          runtime,
+          documents,
           abortSignal: request.signal,
+          onProgress(delta) {
+            writer.write({ type: "reasoning-delta", id: reasoningId, delta });
+          },
         });
+        writer.write({ type: "reasoning-end", id: reasoningId });
         const textId = "engine-gated-delivery";
         writer.write({ type: "text-start", id: textId });
-        writer.write({ type: "text-delta", id: textId, delta: deliveryText });
+        writer.write({
+          type: "text-delta",
+          id: textId,
+          delta: conversational ? conversationDelivery(ticket, runtime) : deliveryText,
+        });
         writer.write({ type: "text-end", id: textId });
+        const gaps = ticket.critiques
+          .at(-1)
+          ?.gaps.filter((gap) => gap.trim())
+          .slice(0, 3);
+        if (conversational && ticket.status === "rejected" && gaps?.length) {
+          writer.write({
+            type: "data-research-choices",
+            data: { topic: ticket.question.slice(0, 2000), options: gaps.map((gap) => gap.slice(0, 400)) },
+          });
+        }
         writer.setOutcome({
           status: ticket.status === "verified" ? "completed" : "failed",
         });
       } catch (error) {
+        writer.write({ type: "reasoning-end", id: reasoningId });
+        if (request.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+          writer.setOutcome({ status: "aborted" });
+          return;
+        }
         const message = error instanceof Error ? error.message : String(error);
         const textId = "engine-error";
         const delivery = [
@@ -125,7 +149,7 @@ export async function handleAutoresearchChat(
           `reason: engine_error`,
           `detail: ${message.slice(0, 500)}`,
           "",
-          "ResearchEngine aborted before Decision. Forest hard gate rejected merge.",
+          "研究流程未产生通过审查的交付。",
         ].join("\n");
         writer.write({ type: "text-start", id: textId });
         writer.write({ type: "text-delta", id: textId, delta: delivery });
