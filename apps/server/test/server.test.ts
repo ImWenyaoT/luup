@@ -104,6 +104,8 @@ test("配置 LUUP_API_TOKEN 或非 loopback live 时强制鉴权（fail-closed�
   });
   assert.equal(allowed.status, 200);
 
+  assert.equal((await fetch(server.url.origin + "/api/config")).status, 401);
+
   // 非 loopback 且未设置 token 的 live 模式仍拒绝未鉴权写入
   delete process.env.LUUP_API_TOKEN;
   const remoteServer = createApp({ store, runtime: "live", hostname: "0.0.0.0" });
@@ -213,6 +215,14 @@ test("Papers 与 Tickets API 支持列表、详情、删除及 Markdown 清理",
   });
   assert.equal(badMill.status, 422);
 
+  for (const invalid of [[2], true, {}, null, -1, 1.2, "invalid", Number.MAX_SAFE_INTEGER + 1]) {
+    const response = await fetch(server.url.origin + "/api/autoresearch/mill/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ topic: "topic", seedQuestions: ["question?"], maxTickets: invalid }),
+    });
+    assert.equal(response.status, 422, JSON.stringify(invalid));
+  }
   const stopIdleMill = await fetch(`${server.url.origin}/api/autoresearch/mill/stop`, { method: "POST" });
   assert.equal(stopIdleMill.status, 200);
 });
@@ -242,12 +252,6 @@ test("本机开发服务能切换运行模式，后续聊天使用选中的模�
   assert.equal((await chat()).status, 503);
   assert.equal((await (await setMode("deterministic")).json()).runtime, "deterministic");
   const send = vi.spyOn(eve, "sendEveTurn").mockResolvedValue({
-    status: "completed",
-    outcome: "handled",
-    sessionEnded: false,
-    sessionId: "preview",
-    deliveryId: "turn",
-    interactions: [],
     reply: "通过 Eve 回复",
     data: undefined,
   });
@@ -276,4 +280,18 @@ test("文档上传接口只解析一次 multipart，保留物理分页，拒绝�
   const duplicate = await fetch(url, { method: "POST", body, headers: { accept: "application/problem+json" } });
   assert.equal(duplicate.status, 422);
   assert.equal((await duplicate.json()).code, "invalid_document");
+});
+
+test("同端口再次启动会拒绝 ready，失败和重复关闭均能收尾", async () => {
+  const store = new AutoresearchStore(":memory:");
+  const first = createApp({ store });
+  await first.ready;
+  const second = createApp({ store, port: first.port });
+  try {
+    await assert.rejects(second.ready, { code: "EADDRINUSE" });
+  } finally {
+    await second.stop(true);
+    await Promise.all([first.stop(), first.stop(true)]);
+    store.close();
+  }
 });

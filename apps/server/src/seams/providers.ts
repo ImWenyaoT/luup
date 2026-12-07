@@ -12,7 +12,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 
 import { StageError } from "../agent/failures.ts";
-import { createSiwcFetch, resolveSiwcAccessToken, siwcStatus } from "./siwc.ts";
+import { createSiwcFetch, resolveSiwcAccessToken, SIWC_API_ORIGIN, siwcStatus } from "./siwc.ts";
 
 export type ProviderId = "openai" | "deepseek" | "openai-compatible";
 
@@ -30,7 +30,6 @@ export type ProviderOverride = {
 const DEFAULT_CONFIG_PATH = join("outputs", "runtime", "provider-config.json");
 
 let override: ProviderOverride = {};
-let version = 0;
 let configuredPath: string | null | undefined = undefined;
 let loadedFromDisk = false;
 
@@ -78,12 +77,12 @@ function ensureLoaded(): void {
   }
 }
 
-function persistOverride(): void {
+function persistOverride(next: ProviderOverride): void {
   const target = resolveConfigPath();
   if (!target) return;
   mkdirSync(dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(override, null, 2), { encoding: "utf8", mode: 0o600 });
+  writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
   try {
     chmodSync(tmp, 0o600);
   } catch {
@@ -106,25 +105,15 @@ export function configureProviderStore(options: { path?: string | null } = {}): 
 export function setProviderOverride(next: ProviderOverride): void {
   ensureLoaded();
   // 切换 provider 时丢弃旧家的 key/base/model/surface，避免 DeepSeek key 落到 OpenAI。
-  if (next.provider !== undefined && next.provider !== override.provider) {
-    override = {
-      provider: next.provider,
-      ...(next.apiKey !== undefined ? { apiKey: next.apiKey } : {}),
-      ...(next.baseUrl !== undefined ? { baseUrl: next.baseUrl } : {}),
-      ...(next.modelId !== undefined ? { modelId: next.modelId } : {}),
-      ...(next.apiSurface !== undefined ? { apiSurface: next.apiSurface } : {}),
-    };
-  } else {
-    override = { ...override, ...next };
-  }
-  version += 1;
-  persistOverride();
+  const updated =
+    next.provider !== undefined && next.provider !== override.provider ? { ...next } : { ...override, ...next };
+  persistOverride(updated);
+  override = updated;
 }
 
 export function clearProviderOverride(): void {
   override = {};
   loadedFromDisk = true;
-  version += 1;
   const target = resolveConfigPath();
   if (target && existsSync(target)) {
     try {
@@ -133,10 +122,6 @@ export function clearProviderOverride(): void {
       /* ignore */
     }
   }
-}
-
-export function providerConfigVersion(): number {
-  return version;
 }
 
 function envProvider(): ProviderId {
@@ -210,12 +195,13 @@ export function providerConfigStatus(): {
 } {
   ensureLoaded();
   const provider = envProvider();
+  const credential = resolveCredential(provider);
   return {
     provider,
-    credential: resolveCredential(provider),
+    credential,
     model_id: resolveModelId(provider),
-    base_url: resolveBaseUrl(provider) ?? null,
-    api_surface: resolveApiSurface(provider),
+    base_url: credential === "siwc" ? SIWC_API_ORIGIN : (resolveBaseUrl(provider) ?? null),
+    api_surface: credential === "siwc" ? "responses" : resolveApiSurface(provider),
   };
 }
 
@@ -271,7 +257,7 @@ export function createLanguageModel(options?: { modelId?: string }) {
         return token;
       },
       fetch: createSiwcFetch(),
-      ...(baseURL ? { baseURL } : {}),
+      baseURL: SIWC_API_ORIGIN,
     });
     // SIWC 协议要求 Responses；chat 表面不可用 plan usage。
     return openai.responses(modelId);

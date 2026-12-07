@@ -27,7 +27,7 @@ export async function withAssignment<T>(
   }
   const store = openResearchStore();
   try {
-    const { ticketId, assignmentId } = store.bindResearchAssignment(
+    const { ticketId, assignmentId } = store.getActiveResearchAssignment(
       parent.sessionId,
       parent.callId,
       ctx.session.id,

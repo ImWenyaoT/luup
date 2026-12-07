@@ -10,6 +10,10 @@ import {
 } from "../lib/research-steps.ts";
 import type { CritiqueResult } from "../../src/autoresearch/types.ts";
 
+function assignmentMessage(assignmentId: string, prompt: string) {
+  return [{ type: "text" as const, text: JSON.stringify({ assignmentId, prompt }) }];
+}
+
 export const research = defineWorkflowTool({
   description:
     "Research a question with source retrieval and independent review. Returns the verified delivery or the evidence gaps.",
@@ -21,16 +25,18 @@ export const research = defineWorkflowTool({
     const intent = caller?.attributes.luupIntent;
     const local = caller?.principalType === "local-dev" && !intent;
     if (intent !== "research" && !local) throw new Error("当前会话未请求研究。");
-    const { id, catalog, existing } = await startResearch(ctx.session.id, ctx.callId, question, local);
+    const { id, catalog, nextRound, existing } = await startResearch(ctx.session.id, ctx.callId, question, local);
     if (existing) return { ...existing, deliveredToProduct: !local };
     try {
-      for (let round = 1; round <= 3; round++) {
+      for (let round = nextRound; round <= 3; round++) {
         ctx.abortSignal.throwIfAborted();
         const { targets, prompt } = await prepareRetrieval(id, round, catalog);
         const replies = await Promise.all(
-          targets.map(async (target): Promise<SourceReply> => {
+          targets.map(async ({ name: target, assignmentId }): Promise<SourceReply> => {
             try {
-              const response = await ctx.agent(target).send(prompt, { signal: ctx.abortSignal });
+              const response = await ctx
+                .agent(target)
+                .send(assignmentMessage(assignmentId, prompt), { signal: ctx.abortSignal });
               const result = await response.result();
               if (result.status !== "completed") throw new Error(result.error?.message ?? result.status);
               return { target, text: result.reply ?? "" };
@@ -40,22 +46,29 @@ export const research = defineWorkflowTool({
           }),
         );
         ctx.abortSignal.throwIfAborted();
-        const reviewPrompt = await prepareReview(id, round, replies);
-        if (replies.every((reply) => reply.error)) throw new Error(replies.map((r) => r.error).join("\n"));
-        const response = await ctx.agent("critic").send<CritiqueResult>(reviewPrompt, {
-          signal: ctx.abortSignal,
-          outputSchema: {
-            type: "object",
-            additionalProperties: false,
-            required: ["verdict", "rationale", "gaps"],
-            properties: {
-              verdict: { type: "string", enum: ["supports", "contradicts", "insufficient"] },
-              rationale: { type: "string", minLength: 1 },
-              gaps: { type: "array", items: { type: "string" } },
+        const reviewInput = await prepareReview(id, round, replies);
+        if (reviewInput.kind === "reviewed") continue;
+        if (reviewInput.kind === "failed") throw new Error(reviewInput.error);
+        const response = await ctx
+          .agent("critic")
+          .send<CritiqueResult>(
+            assignmentMessage(reviewInput.assignmentId, reviewInput.prompt),
+            {
+              signal: ctx.abortSignal,
+              outputSchema: {
+                type: "object",
+                additionalProperties: false,
+                required: ["verdict", "rationale", "gaps"],
+                properties: {
+                  verdict: { type: "string", enum: ["supports", "contradicts", "insufficient"] },
+                  rationale: { type: "string", minLength: 1 },
+                  gaps: { type: "array", items: { type: "string" } },
+                },
+              },
             },
-          },
-        });
+          );
         const review = await response.result();
+        ctx.abortSignal.throwIfAborted();
         if (review.status !== "completed" || !review.data)
           throw new Error(review.error?.message ?? "评审未返回有效结果。");
         const decision = await assessReview(id, round, {

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished, test } from "vitest";
 
+import { mintPaperDraft } from "../src/autoresearch/mill/paper.ts";
 import { ResearchMill } from "../src/autoresearch/mill/mill.ts";
 import { createFsPaperStore, createMemoryPaperStore } from "../src/autoresearch/mill/paper-store.ts";
 import { MillRegistry } from "../src/autoresearch/mill/registry.ts";
@@ -177,7 +178,13 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
 
   // 新 MillRegistry 读取同一 store 可恢复上次战役快照
   const restored = new MillRegistry({ runtime: "deterministic", store });
-  assert.equal(restored.status().status, "completed");
+  const previous = restored.status();
+  assert.equal(previous.status, "completed");
+  assert.throws(
+    () => restored.start({ topic: "new", seedQuestions: [], targetPapers: 1, maxTickets: 2 }),
+    /empty_seeds/,
+  );
+  assert.deepEqual(restored.status(), previous);
 
   // createFsPaperStore 真实落盘验证
   const dir = mkdtempSync(join(tmpdir(), "luup-fs-paper-"));
@@ -205,4 +212,108 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
   assert.equal(startedDet.status, "running");
   const stoppedDet = await detRegistry.stop();
   assert.ok(["stopped", "exhausted"].includes(stoppedDet.status));
+});
+
+test("停止战役后才返回的研究结果不会铸造 Paper", async () => {
+  const papers = createMemoryPaperStore();
+  const mill = new ResearchMill({
+    runResearch(question, { abortSignal } = {}) {
+      return new Promise((resolve) => {
+        abortSignal!.addEventListener("abort", () => resolve(verifiedResult(question, 1)), { once: true });
+      });
+    },
+    paperStore: papers,
+  });
+  mill.start({ topic: "Pilot", seedQuestions: ["Question"], maxTickets: 1, targetPapers: 1 });
+  const snap = await mill.stop();
+  assert.equal(snap.status, "stopped");
+  assert.equal(snap.quantity.papersProduced, 0);
+  assert.equal(papers.files.size, 0);
+});
+
+test("导出 Paper 只收录通过最后评审的发现，保留完整交付文本", () => {
+  const { ticket } = verifiedResult("Pilot", 1);
+  const summary = "First-round claim the second review overturned.";
+  ticket.assignments = [
+    {
+      id: "old",
+      ticketId: ticket.id,
+      role: "literature",
+      status: "completed",
+      sessionId: "old",
+      round: 1,
+      startedAt: null,
+      finishedAt: null,
+      error: null,
+      report: {
+        assignmentId: "old",
+        role: "literature",
+        evidence: ticket.evidence,
+        summary,
+        critique: null,
+        at: ticket.createdAt,
+      },
+    },
+  ];
+  ticket.deliveryText = "Verified. ".repeat(100) + "End of the approved findings.";
+  const paper = mintPaperDraft(ticket);
+  assert.ok(paper.bodyMarkdown.includes(ticket.deliveryText));
+  assert.ok(!paper.bodyMarkdown.includes(summary));
+});
+
+test("用尽议题后遇到重复的补查问题可以正常停止", async () => {
+  const mill = new ResearchMill({
+    async runResearch(q) {
+      return rejectedResult(q, 1);
+    },
+  });
+  const topic = "Pilot";
+  const alreadyTried =
+    "Continue research on: Pilot. Propose the next concrete experiment or claim to verify (ticket 2).";
+  mill.start({ topic, seedQuestions: [alreadyTried], maxTickets: 3, targetPapers: 1 });
+  const snap = await mill.waitUntilSettled();
+  assert.equal(snap.status, "exhausted");
+  assert.equal(snap.ticketsStarted, 1);
+});
+
+test("论文文件落盘失败会清理临时文件，数据库不发布该论文", () => {
+  const store = new AutoresearchStore(":memory:");
+  const dir = mkdtempSync(join(tmpdir(), "luup-paper-write-"));
+  onTestFinished(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const fsStore = createFsPaperStore(dir);
+  const paper = mintPaperDraft(verifiedResult("Paper", 1).ticket);
+  const filename = paper.id + ".md";
+  mkdirSync(join(dir, filename));
+  assert.throws(() => store.savePaper(paper, () => fsStore.save(paper)));
+  assert.equal(store.getPaper(paper.id), null);
+  assert.deepEqual(readdirSync(dir), [filename]);
+});
+
+test("API 关闭前会取消执行中的 Mill 并写入最终状态", async () => {
+  const store = new AutoresearchStore(":memory:");
+  const registry = new MillRegistry({
+    store,
+    runtime: "deterministic",
+    createMill: () =>
+      new ResearchMill({
+        onUpdate: (snapshot) => store.saveMillSnapshot(snapshot),
+        runResearch: (_, options) =>
+          new Promise((_, reject) => {
+            options!.abortSignal!.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+          }),
+      }),
+  });
+  const api = createApp({ store, runtime: "deterministic", mill: { registry } });
+  try {
+    await api.ready;
+    registry.start({ topic: "topic", seedQuestions: ["question"], targetPapers: 1, maxTickets: 2 });
+    await api.stop(true);
+    assert.equal(store.latestMillSnapshot()?.status, "stopped");
+  } finally {
+    await api.stop(true);
+    store.close();
+  }
 });

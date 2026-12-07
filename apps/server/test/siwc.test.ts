@@ -358,3 +358,18 @@ test("providers：SIWC → credential=siwc；DeepSeek 环境变量仍独立", ()
   assert.equal(providerConfigStatus().provider, "openai");
   assert.equal(providerConfigStatus().credential, "siwc");
 });
+
+test("刷新遇到临时故障保留会话，重试时不会覆盖另一进程完成的新登录", async () => {
+  writeSession({ accessToken: "expired", refreshToken: "r1", expiresAt: Date.now() - 1 });
+  configureSiwc({ fetch: async () => new Response("offline", { status: 503 }) });
+  assert.equal(await resolveSiwcAccessToken(), null);
+  assert.equal(siwcStatus().signed_in, true);
+  configureSiwc({
+    fetch: async () => {
+      writeSession({ accessToken: "new-login", refreshToken: "other", expiresAt: Date.now() + 3600000 });
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    },
+  });
+  assert.equal(await resolveSiwcAccessToken(), null);
+  assert.equal(await resolveSiwcAccessToken(), "new-login");
+});

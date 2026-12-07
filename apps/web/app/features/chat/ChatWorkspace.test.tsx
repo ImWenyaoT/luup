@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -32,7 +32,7 @@ function reply(withChoices: boolean) {
   });
 }
 
-function renderWorkspace(onPost: (url: string, request: RequestInit) => Response) {
+function renderWorkspace(onPost: (url: string, request: RequestInit) => Response | Promise<Response>) {
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (url === "/api/config") return Response.json({ runtime: "live", model_id: "local-model" });
@@ -120,4 +120,41 @@ test("解析失败保留已选资料，并把每个工作区标签的资料隔�
   fireEvent.click(screen.getByRole("tab", { name: "新对话" }));
   expect(within(screen.getByRole("tabpanel")).getByText(document.name)).toBeVisible();
   expect(uploads).toBe(2);
+});
+
+test("同一轮快速重复提交只发一个请求", async () => {
+  let requests = 0;
+  renderWorkspace(() => {
+    requests++;
+    return reply(false);
+  });
+  act(() => {
+    send("重复发送");
+    send("重复发送");
+  });
+  await screen.findByText("已完成实验设置核查。");
+  expect(requests).toBe(1);
+});
+
+test("附件批次失败时取消其余解析，原有资料仍可发送", async () => {
+  let sibling: AbortSignal | null | undefined;
+  renderWorkspace((url, request) => {
+    if (url === "/api/chat") return reply(false);
+    const file = (request.body as FormData).get("file") as File;
+    if (file.name === document.name) return Response.json(document);
+    if (file.name === "不可读.md") return Response.json({ detail: "没有文本" }, { status: 422 });
+    sibling = request.signal;
+    return new Promise<Response>((_, reject) =>
+      sibling?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
+    );
+  });
+  attach(document.name);
+  await screen.findByRole("button", { name: "移除 " + document.name });
+  const input = screen.getByRole("tabpanel").querySelector<HTMLInputElement>('input[type="file"]')!;
+  fireEvent.change(input, { target: { files: [new File(["x"], "未完成.md"), new File(["y"], "不可读.md")] } });
+  await screen.findByRole("alert");
+  expect(sibling?.aborted).toBe(true);
+  expect(screen.getByRole("button", { name: "移除 " + document.name })).toBeEnabled();
+  send("继续");
+  await screen.findByText("已完成实验设置核查。");
 });

@@ -1,4 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
+import { isIPv6 } from "node:net";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
@@ -9,6 +11,7 @@ import { handleChat } from "./api/chat.ts";
 import { problemResponse } from "./api/problem-details.ts";
 import { serveStaticWeb } from "./api/static-web.ts";
 import { handleAutoresearchChat, type AutoresearchChatDeps } from "./autoresearch/chat.ts";
+import { createFsPaperStore } from "./autoresearch/mill/paper-store.ts";
 import { MillRegistry, type MillRegistryDeps } from "./autoresearch/mill/registry.ts";
 import type { StartMillInput } from "./autoresearch/mill/types.ts";
 import { AutoresearchStore } from "./autoresearch/store/sqlite.ts";
@@ -28,13 +31,18 @@ import {
   type ProviderId,
 } from "./seams/index.ts";
 
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-
 function json(status: number, body: unknown, extraHeaders: Record<string, string> = {}): Response {
   return Response.json(body, {
     status,
     headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
   });
+}
+
+function millBudget(value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  const count = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
+  if (!Number.isSafeInteger(count) || count < 1) throw new Error("研究预算和目标数量必须为正整数。");
+  return count;
 }
 
 function projectSiwcStatus() {
@@ -137,6 +145,7 @@ function createElysiaApp(options: ServerOptions) {
         return mode;
       },
       store,
+      paperStore: createFsPaperStore(papersDir),
       createMill: options.mill?.createMill,
     });
 
@@ -178,13 +187,13 @@ function createElysiaApp(options: ServerOptions) {
       if (!authHeader) return false;
       return timingSafeTokenCompare(authHeader, `Bearer ${apiToken}`);
     }
-    return mode === "deterministic" || loopback;
+    return loopback;
   };
 
   const readyResponse = () => {
     const databaseReady = store.isReady();
     const modelConfigured = mode === "deterministic" || providerConfigStatus().credential !== "absent";
-    const authConfigured = apiToken !== null || mode === "deterministic" || loopback;
+    const authConfigured = apiToken !== null || loopback;
     const ready = databaseReady && modelConfigured && authConfigured;
     return json(ready ? 200 : 503, {
       status: ready ? "ready" : "not_ready",
@@ -196,7 +205,7 @@ function createElysiaApp(options: ServerOptions) {
     });
   };
 
-  return new Elysia({ aot: false })
+  const app = new Elysia({ aot: false })
     .onError(({ code, error, request }) => {
       if (code === "PARSE" || error instanceof SyntaxError) {
         return errorProblem(request, 400, {
@@ -222,7 +231,9 @@ function createElysiaApp(options: ServerOptions) {
         instance: request.url,
       });
     })
-    .get("/api/config", () => json(200, projectConfigStatus(mode)))
+    .get("/api/config", ({ request }) =>
+      authorized(request) ? json(200, projectConfigStatus(mode)) : unauthorized("/api/config", request),
+    )
     .put("/api/config", ({ body, request }) => {
       if (!authorized(request)) return unauthorized("/api/config", request);
       const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
@@ -370,6 +381,7 @@ function createElysiaApp(options: ServerOptions) {
     })
     .post("/api/auth/siwc/start", async ({ request }) => {
       if (!authorized(request)) return unauthorized("/api/auth/siwc/start", request);
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         let resolveEarly!: (info: { authorize_url: string; redirect_uri: string }) => void;
         let rejectEarly!: (err: unknown) => void;
@@ -389,8 +401,8 @@ function createElysiaApp(options: ServerOptions) {
         });
         const info = await Promise.race([
           early,
-          sleep(15_000).then(() => {
-            throw new Error("SIWC authorize URL timed out");
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("SIWC authorize URL timed out")), 15000).unref();
           }),
         ]);
         return json(200, { authorize_url: info.authorize_url, redirect_uri: info.redirect_uri });
@@ -402,6 +414,8 @@ function createElysiaApp(options: ServerOptions) {
           detail,
           instance: "/api/auth/siwc/start",
         });
+      } finally {
+        clearTimeout(timer);
       }
     })
     .post("/api/auth/siwc/logout", ({ request }) => {
@@ -435,14 +449,12 @@ function createElysiaApp(options: ServerOptions) {
       const seedQuestions = Array.isArray(raw.seedQuestions)
         ? raw.seedQuestions.filter((q): q is string => typeof q === "string")
         : [];
-      const targetPapers = typeof raw.targetPapers === "number" ? raw.targetPapers : Number(raw.targetPapers);
-      const maxTickets = typeof raw.maxTickets === "number" ? raw.maxTickets : Number(raw.maxTickets);
       try {
         const snapshot = millRegistry.start({
           topic,
           seedQuestions,
-          targetPapers: Number.isFinite(targetPapers) ? targetPapers : 1,
-          maxTickets: Number.isFinite(maxTickets) ? maxTickets : 8,
+          targetPapers: millBudget(raw.targetPapers, 1),
+          maxTickets: millBudget(raw.maxTickets, 8),
         });
         return json(202, snapshot);
       } catch (error) {
@@ -626,13 +638,14 @@ function createElysiaApp(options: ServerOptions) {
       }
       return new Response(null, { status: 404 });
     });
+  return { app, millRegistry };
 }
 
-export type App = ReturnType<typeof createElysiaApp>;
+export type App = ReturnType<typeof createElysiaApp>["app"];
 
 export function createApp(options: ServerOptions): LuupServer {
   const reportError = options.reportError ?? ((message, error) => console.error(message, error));
-  const app = createElysiaApp(options);
+  const { app, millRegistry } = createElysiaApp(options);
 
   const fetchHandler = async (req: Request): Promise<Response> => {
     try {
@@ -663,10 +676,8 @@ export function createApp(options: ServerOptions): LuupServer {
     port,
   });
 
-  const ready = new Promise<void>((resolvePromise) => {
-    if (nodeServer.listening) resolvePromise();
-    else nodeServer.once("listening", resolvePromise);
-  });
+  const ready = nodeServer.listening ? Promise.resolve() : once(nodeServer, "listening").then(() => undefined);
+  let stopped: Promise<void> | undefined;
 
   return {
     ready,
@@ -678,21 +689,20 @@ export function createApp(options: ServerOptions): LuupServer {
     get url(): URL {
       const address = nodeServer.address();
       const actualPort = typeof address === "object" && address ? address.port : port;
-      return new URL(`http://${hostname === "0.0.0.0" ? "127.0.0.1" : hostname}:${actualPort}`);
+      const host = hostname === "0.0.0.0" ? "127.0.0.1" : hostname === "::" ? "::1" : hostname;
+      return new URL(`http://${isIPv6(host) ? "[" + host + "]" : host}:${actualPort}`);
     },
-    stop: async (closeActiveConnections?: boolean) => {
-      return new Promise<void>((resolvePromise, rejectPromise) => {
-        if (
-          closeActiveConnections &&
-          typeof (nodeServer as { closeAllConnections?: () => void }).closeAllConnections === "function"
-        ) {
-          (nodeServer as { closeAllConnections: () => void }).closeAllConnections();
-        }
-        nodeServer.close((err) => {
-          if (err) rejectPromise(err);
-          else resolvePromise();
+    stop(closeActiveConnections = false) {
+      stopped ??= new Promise<void>((resolve, reject) => {
+        nodeServer.close((error) => {
+          if (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(error);
+          else resolve();
         });
+      }).then(async () => {
+        await millRegistry.stop();
       });
+      if (closeActiveConnections && "closeAllConnections" in nodeServer) nodeServer.closeAllConnections();
+      return stopped;
     },
     fetch: fetchHandler,
     rawServer: nodeServer,
@@ -701,16 +711,15 @@ export function createApp(options: ServerOptions): LuupServer {
 
 export function createDefaultApp(options: Pick<ServerOptions, "hostname" | "port" | "staticDir"> = {}) {
   const store = new AutoresearchStore(process.env.LUUP_DATABASE || "outputs/runtime/luup.db");
-  store.reconcileInterruptedMills();
-  const mode = runtimeMode();
-  const server = createApp({
-    store,
-    runtime: mode,
-    hostname: options.hostname,
-    port: options.port,
-    staticDir: options.staticDir,
-  });
-  return { server, store };
+  try {
+    const mode = runtimeMode();
+    store.reconcileInterruptedMills();
+    const server = createApp({ store, runtime: mode, ...options });
+    return { server, store };
+  } catch (error) {
+    store.close();
+    throw error;
+  }
 }
 
 export function runtimeMode(raw: string | undefined = process.env.LUUP_RUNTIME): "live" | "deterministic" {

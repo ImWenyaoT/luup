@@ -12,18 +12,21 @@ export function ResearchAttachments({
   onChange,
   busy,
   uploading,
-  onUploading,
+  startUpload,
+  finishUpload,
 }: {
   attachments: Attachment[];
   onChange: (attachments: Attachment[]) => void;
   busy: boolean;
   uploading: boolean;
-  onUploading: (busy: boolean) => void;
+  startUpload: () => AbortController | undefined;
+  finishUpload: () => void;
 }) {
   const api = useApiClient();
   const [error, setError] = useState("");
   async function select(files: File[]) {
-    onUploading(true);
+    const upload = startUpload();
+    if (!upload) return;
     setError("");
     try {
       const selected = await Promise.all(
@@ -37,17 +40,19 @@ export function ResearchAttachments({
             method: "POST",
             headers: token ? { Authorization: "Bearer " + token } : {},
             body: form,
+            signal: upload.signal,
           });
           return { file, document: await parseJson<ResearchDocument>(response) };
         }),
       );
       if (selected.flatMap((item) => item.document.pages).reduce((sum, p) => sum + p.length, 0) > 750000)
         throw new Error("附件正文合计过长，请按章节拆分。");
-      onChange(selected);
+      if (!upload.signal.aborted) onChange(selected);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "附件读取失败，请重试。");
+      if (!upload.signal.aborted) setError(err instanceof Error ? err.message : "附件读取失败，请重试。");
+      upload.abort();
     } finally {
-      onUploading(false);
+      finishUpload();
     }
   }
   return (

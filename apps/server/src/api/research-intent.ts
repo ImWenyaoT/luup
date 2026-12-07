@@ -9,22 +9,26 @@ const requestPrefix =
   /^(?:请\s*)?(?:(?:你能不能|你能|能否|能不能|可以|麻烦你?|帮我|帮忙|给我|替我|请你|你来|我们来|我想让你|我想|做个|做一下)\s*)*(?:深入|详细|系统地?)?\s*(?:研究(?!生|者|所|院|员|表明|显示|发现)|调研|查证|核实|调查)(?:一下|下|看看)?\s*[：:,，]?\s*/u;
 const englishPrefix = /^(?:please\s+)?(?:research|investigate|look into)\b[\s:,-]*/i;
 const referent = /^(?:这个(?:问题|话题|说法)?|这一点|上面(?:的内容|的问题)?|它|一下|吧)?[。？?!！\s]*$/u;
-const textOf = (message: Message) =>
+export const messageText = (message: Message) =>
   message.parts
     .filter((p) => p.type === "text")
     .map((p) => p.text ?? "")
-    .join("")
-    .trim();
+    .join("");
 
-export function researchIntent(messages: Message[]): { question: string } | { choices: Choices } | null {
+export function researchIntent(
+  messages: Message[],
+  hasDocuments = false,
+): { question: string } | { choices: Choices } | null {
   const last = messages.at(-1);
   if (!last || last.role !== "user") return null;
-  const text = textOf(last);
+  const text = messageText(last).trim();
   const previous = messages.at(-2);
   const pending = choicesSchema.safeParse(
     previous?.role === "assistant" ? previous.parts.find((p) => p.type === "data-research-choices")?.data : undefined,
   );
-  if (pending.success && !/^(?:算了|取消|先不研究|不用了|换个话题)/u.test(text)) {
+  const match = text.match(requestPrefix) ?? text.match(englishPrefix);
+  if (pending.success && /^(?:算了|取消|先不研究|不用了|换个话题)/u.test(text)) return null;
+  if (pending.success && !match) {
     const { topic, options } = pending.data;
     const index = /^(?:选|第)?([1-4一二三四])(?:个|项)?[。！!]?$/u.exec(text)?.[1];
     const ordinal = index && ("一二三四".includes(index) ? "一二三四".indexOf(index) + 1 : Number(index));
@@ -32,14 +36,16 @@ export function researchIntent(messages: Message[]): { question: string } | { ch
     if (!focus) return { choices: pending.data };
     return { question: topic ? topic + "\n研究角度：" + focus : focus };
   }
-  const match = text.match(requestPrefix) ?? text.match(englishPrefix);
-  if (!match) return null;
+  if (!match) return hasDocuments ? { question: text } : null;
   let topic = text.slice(match[0].length).trim();
   if (referent.test(topic)) {
     topic = "";
-    for (const message of messages.slice(0, -1).reverse()) {
-      if (message.role === "user" && textOf(message)) {
-        topic = textOf(message).slice(0, 2000);
+    for (let i = messages.length - 2; i >= 0; i--) {
+      const message = messages[i]!;
+      if (message.role !== "user") continue;
+      const previousText = messageText(message).trim();
+      if (previousText) {
+        topic = previousText.slice(0, 2000);
         break;
       }
     }

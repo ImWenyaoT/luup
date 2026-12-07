@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { json } from "node:stream/consumers";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const question = "How many participants completed the pilot and how many were screened?";
@@ -96,14 +97,25 @@ function modelResponse(res, turn, stream) {
   res.end("data: [DONE]\n\n");
 }
 
-await test("产品研究请求通过真实 Eve 子会话补查附件并交付已冻结的证据", { timeout: 90_000 }, async (t) => {
+await test("真实 Eve 产品 HTTP", { timeout: 90_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "luup-eve-product-"));
   const database = join(dir, "research.sqlite");
   const modelErrors = [];
   const track = { repeatedReads: 0, rootCalls: 0 };
+  const blocked = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const model = createServer((req, res) => {
     void json(req)
-      .then((body) => {
+      .then(async (body) => {
+        if (
+          body.tools?.some((tool) => tool.function.name === "read_document_page") &&
+          JSON.stringify(body.messages).includes("cancel-while-reading.txt")
+        ) {
+          blocked.resolve();
+          await release.promise;
+          if (!res.destroyed) modelResponse(res, "Interrupted", body.stream);
+          return;
+        }
         assert.equal(req.url, "/v1/chat/completions");
         modelResponse(res, modelTurn(body, track), body.stream);
       })
@@ -113,7 +125,7 @@ await test("产品研究请求通过真实 Eve 子会话补查附件并交付已
       });
   }).listen(0, "127.0.0.1");
   await once(model, "listening");
-  const entry = fileURLToPath(new URL("../dist/server.mjs", import.meta.url));
+  const entry = process.env.LUUP_TEST_SERVER_ENTRY ?? fileURLToPath(new URL("../dist/server.mjs", import.meta.url));
   const app = spawn(process.execPath, [entry, "--live"], {
     cwd: dir,
     stdio: ["ignore", "pipe", "pipe"],
@@ -138,6 +150,7 @@ await test("产品研究请求通过真实 Eve 子会话补查附件并交付已
     diagnostic = (diagnostic + chunk).slice(-4000);
   });
   t.after(async () => {
+    release.resolve();
     app.kill("SIGTERM");
     const timer = setTimeout(() => app.kill("SIGKILL"), 5000).unref();
     await exited;
@@ -152,62 +165,104 @@ await test("产品研究请求通过真实 Eve 子会话补查附件并交付已
     if (origin) break;
   }
   assert.ok(origin, diagnostic);
-  function ask(question, documents) {
+  function ask(question, documents, signal = AbortSignal.timeout(55_000)) {
     return fetch(origin + "/api/chat", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      signal: AbortSignal.timeout(55_000),
+      signal,
       body: JSON.stringify({ messages: [{ role: "user", parts: [{ type: "text", text: question }] }], documents }),
     });
   }
-  const res = await ask(question, [
-    { name: "pilot.txt", pages: ["Twelve participants completed the pilot.", "Eighteen participants were screened."] },
-  ]);
-  const stream = await res.text();
-  assert.equal(res.status, 200);
-  assert.deepEqual(modelErrors, [], diagnostic);
-  assert.equal(track.rootCalls, 1, "A completed research workflow must finish without a second root model call");
-  assert.ok(stream.includes(answer), stream + "\n" + diagnostic);
-  assert.doesNotMatch(stream, /UNTRUSTED_ROOT/);
   const db = new DatabaseSync(database, { readOnly: true });
   try {
-    const ticket = JSON.parse(db.prepare("SELECT payload_json FROM tickets").get().payload_json);
-    assert.equal(ticket.status, "verified");
-    assert.equal(ticket.question, question);
-    assert.deepEqual(
-      ticket.evidence.map((hit) => hit.evidenceId),
-      ["doc_1_p1_0", "doc_1_p2_0"],
-    );
-    assert.deepEqual(
-      ticket.assignments.map((a) => [a.role, a.round]),
-      [
-        ["literature", 1],
-        ["critic", 1],
-        ["literature", 2],
-        ["critic", 2],
-      ],
-    );
-    const children = ticket.assignments.map((a) => a.sessionId);
-    assert.ok(children.every(Boolean));
-    assert.equal(new Set(children).size, 4);
-    assert.deepEqual(
-      ticket.critiques.map((c) => c.verdict),
-      ["insufficient", "supports"],
-    );
+    await t.test("两轮研究交付和四个独立子会话", async (t) => {
+      const start = performance.now();
+      const res = await ask(question, [
+        {
+          name: "pilot.txt",
+          pages: ["Twelve participants completed the pilot.", "Eighteen participants were screened."],
+        },
+      ]);
+      const stream = await res.text();
+      const elapsed = performance.now() - start;
+      assert.equal(res.status, 200);
+      assert.deepEqual(modelErrors, [], diagnostic);
+      assert.equal(track.rootCalls, 1, "A completed research workflow must finish without a second root model call");
+      assert.ok(stream.includes(answer), stream + "\n" + diagnostic);
+      assert.doesNotMatch(stream, /UNTRUSTED_ROOT/);
+      const ticket = JSON.parse(
+        db.prepare("SELECT payload_json FROM tickets WHERE question = ?").get(question).payload_json,
+      );
+      assert.equal(ticket.status, "verified");
+      assert.equal(ticket.question, question);
+      assert.deepEqual(
+        ticket.evidence.map((hit) => hit.evidenceId),
+        ["doc_1_p1_0", "doc_1_p2_0"],
+      );
+      assert.deepEqual(
+        ticket.assignments.map((a) => [a.role, a.round]),
+        [
+          ["literature", 1],
+          ["critic", 1],
+          ["literature", 2],
+          ["critic", 2],
+        ],
+      );
+      const children = ticket.assignments.map((a) => a.sessionId);
+      assert.ok(children.every(Boolean));
+      assert.equal(new Set(children).size, 4);
+      assert.deepEqual(
+        ticket.critiques.map((c) => c.verdict),
+        ["insufficient", "supports"],
+      );
 
-    const repeatQuestion = "How many samples does this file contain?";
-    const repeated = await ask(repeatQuestion, [{ name: "repeated-read.txt", pages: ["12"] }]);
-    const interrupted = await repeated.text();
-    assert.equal(track.repeatedReads, 8, diagnostic);
-    assert.deepEqual(modelErrors, [], diagnostic);
-    assert.doesNotMatch(interrupted, /host-gate.*verified/);
-    const failed = db.prepare("SELECT payload_json FROM tickets WHERE id != ?").get(ticket.id);
-    const stopped = JSON.parse(failed.payload_json);
-    assert.equal(stopped.question, repeatQuestion);
-    assert.equal(stopped.status, "failed");
-    assert.equal(stopped.decisions.length, 0);
-    assert.equal(stopped.assignments[0].status, "failed");
-    assert.match(stopped.assignments[0].error, /八次模型调用上限/);
+      t.diagnostic("Verified two-round research over HTTP: " + elapsed.toFixed(1) + " ms");
+    });
+    await t.test("重复读取受到模型预算限制", async () => {
+      const repeatQuestion = "How many samples does this file contain?";
+      const repeated = await ask(repeatQuestion, [{ name: "repeated-read.txt", pages: ["12"] }]);
+      const interrupted = await repeated.text();
+      assert.equal(track.repeatedReads, 8, diagnostic);
+      assert.deepEqual(modelErrors, [], diagnostic);
+      assert.doesNotMatch(interrupted, /host-gate.*verified/);
+      const failed = db.prepare("SELECT payload_json FROM tickets WHERE question = ?").get(repeatQuestion);
+      const stopped = JSON.parse(failed.payload_json);
+      assert.equal(stopped.question, repeatQuestion);
+      assert.equal(stopped.status, "failed");
+      assert.equal(stopped.decisions.length, 0);
+      assert.equal(stopped.assignments[0].status, "failed");
+      assert.match(stopped.assignments[0].error, /八次模型调用上限/);
+    });
+    await t.test("断开 HTTP 取消执行中的研究", async () => {
+      const controller = new AbortController();
+      const cancelQuestion = "Which samples were included?";
+      const pending = ask(
+        cancelQuestion,
+        [{ name: "cancel-while-reading.txt", pages: ["A sample"] }],
+        controller.signal,
+      )
+        .then((response) => response.text())
+        .catch(() => undefined);
+      try {
+        await Promise.race([
+          blocked.promise,
+          delay(8000, undefined, { ref: false }).then(() => {
+            throw Error("Model did not receive the document task");
+          }),
+        ]);
+        controller.abort();
+        const row = db.prepare("SELECT status FROM tickets WHERE question = ?");
+        const deadline = AbortSignal.timeout(5000);
+        while (row.get(cancelQuestion)?.status !== "failed") {
+          deadline.throwIfAborted();
+          await delay(20);
+        }
+      } finally {
+        controller.abort();
+        release.resolve();
+        await pending;
+      }
+    });
   } finally {
     db.close();
   }

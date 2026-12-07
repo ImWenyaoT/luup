@@ -25,7 +25,7 @@ export function delegatedResearch(role: RetrievalAgent, docs: ResearchDocument[]
       ticketId: ticket.id,
       round: 1,
       status: "running",
-      sessionId: "",
+      sessionId: "child",
       report: null,
       error: null,
       startedAt: ticket.createdAt,

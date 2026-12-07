@@ -10,19 +10,21 @@ test("Eve 从 MCP 发现命名工具并冻结实际回执，每次发现、执�
   const { ctx, evidence } = delegatedResearch("web");
   const close = vi.fn(async () => {});
   const execute = vi.fn(async () => ({ content: [{ type: "text", text: "原始观测" }] }));
-  const open = vi.spyOn(mcp, "openEnabledMcpSession").mockResolvedValue({
+  const source = {
     loadedServers: [],
     warnings: [],
     close,
     tools: {
       mcp__lab__read: {
+        serverId: "lab",
         title: "Lab · read",
         locator: "mcp:lab/read",
         url: null,
         definition: tool({ description: "Read", inputSchema: z.object({ query: z.string() }), execute }),
       },
     },
-  });
+  };
+  const open = vi.spyOn(mcp, "openEnabledMcpSession").mockResolvedValue(source);
   try {
     const dynamic = {
       ...ctx("catalog"),
@@ -32,9 +34,12 @@ test("Eve 从 MCP 发现命名工具并冻结实际回执，每次发现、执�
     expect(Object.keys(catalog ?? {})).toEqual(["mcp__lab__read"]);
     expect(close).toHaveBeenCalledTimes(1);
     const read = catalog!.mcp__lab__read!;
+    // Alias suffixes can change when tools from other discovery peers disappear.
+    open.mockResolvedValue({ ...source, tools: { mcp__lab__read_2: source.tools.mcp__lab__read } });
     expect(await read.execute({ query: "question" }, ctx("one"))).toMatchObject({
       evidence_id: evidence()[0]?.evidenceId,
     });
+    expect(open).toHaveBeenLastCalledWith({ serverId: "lab" });
     expect(evidence()).toMatchObject([{ source: "mcp", locator: "mcp:lab/read", summary: "原始观测" }]);
     execute.mockRejectedValueOnce(new Error("MCP offline"));
     await expect(read.execute({ query: "question" }, ctx("two"))).rejects.toThrow("MCP offline");

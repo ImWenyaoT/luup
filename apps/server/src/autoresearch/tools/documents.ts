@@ -2,12 +2,17 @@ import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { withAssignment } from "./assignment.ts";
 
+export const maxDocumentPages = 400;
+export const maxDocumentChars = 500000;
+
 export const documentSchema = z
   .object({
     name: z.string().trim().min(1).max(250),
-    pages: z.array(z.string().max(500000)).min(1).max(400),
+    pages: z.array(z.string().max(maxDocumentChars)).min(1).max(maxDocumentPages),
   })
-  .refine((doc) => doc.pages.some((page) => page.trim()) && doc.pages.reduce((n, p) => n + p.length, 0) <= 500000);
+  .refine(
+    (doc) => doc.pages.some((page) => page.trim()) && doc.pages.reduce((n, p) => n + p.length, 0) <= maxDocumentChars,
+  );
 export type ResearchDocument = z.infer<typeof documentSchema>;
 export const documentsSchema = z
   .array(documentSchema)
@@ -22,23 +27,7 @@ export const searchDocumentPages = defineTool({
   inputSchema: z.object({ phrase: z.string().trim().min(1).max(180) }),
   execute: ({ phrase }, ctx) =>
     withAssignment("documents", ctx, ({ store, ticketId }) => {
-      const documents = store.getResearchDocuments(ticketId);
-      const matches = documents
-        .flatMap((doc, i) =>
-          doc.pages.flatMap((text, j) => {
-            const index = text.toLowerCase().indexOf(phrase.toLowerCase());
-            return index < 0
-              ? []
-              : [
-                  {
-                    document: i + 1,
-                    page: j + 1,
-                    offset: Math.max(0, index - 450),
-                  },
-                ];
-          }),
-        )
-        .slice(0, 30);
+      const matches = store.searchResearchDocumentPages(ticketId, phrase);
       return {
         matches,
         guidance: matches.length
@@ -57,10 +46,9 @@ export const readDocumentPage = defineTool({
   }),
   execute: ({ document, page, offset = 0 }, ctx) =>
     withAssignment("documents", ctx, ({ store, ticketId, freeze }) => {
-      const documents = store.getResearchDocuments(ticketId);
-      const doc = documents[document - 1],
-        text = doc?.pages[page - 1];
-      if (!doc || !text || offset >= text.length) return { error: "Page or offset unavailable" };
+      const doc = store.getResearchDocumentPage(ticketId, document, page);
+      if (!doc || offset >= doc.text.length) return { error: "Page or offset unavailable" };
+      const text = doc.text;
       const excerpt = text.slice(offset, offset + 2800);
       if (!excerpt.trim()) return { error: "No readable text in this section" };
       const evidenceId = "doc_" + document + "_p" + page + "_" + offset;

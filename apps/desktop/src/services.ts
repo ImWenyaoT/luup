@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,11 +24,6 @@ export type StartManagedServicesOptions = {
   fetchImpl?: typeof fetch;
   execPath?: string;
 };
-
-export function parseServerReadyOrigin(line: string): string | null {
-  const match = line.match(/luup api (https?:\/\/[^\s]+)/);
-  return match ? match[1].replace(/\/$/, "") : null;
-}
 
 export function killProcessTree(child: ChildProcess | null): void {
   if (!child || child.killed || child.exitCode !== null) return;
@@ -80,7 +76,7 @@ export async function waitForHttpOk(
   );
 }
 
-function appendLines(buffer: string[], chunk: string): string[] {
+function appendLines(buffer: string[], chunk: string) {
   const lines = chunk
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
@@ -89,7 +85,6 @@ function appendLines(buffer: string[], chunk: string): string[] {
     buffer.push(line);
     if (buffer.length > MAX_LOG_LINES) buffer.shift();
   }
-  return lines;
 }
 
 /** 按需拉起本机服务；打包态只起单源服务端进程，开发态拉起 API + Web。 */
@@ -103,9 +98,15 @@ export function startManagedServices(
   let apiChild: ChildProcess | null = null;
   let webChild: ChildProcess | null = null;
 
+  let stopped = false;
   const stop = () => {
-    killProcessTree(apiChild);
-    killProcessTree(webChild);
+    if (stopped) return;
+    stopped = true;
+    if (config.mode === "packaged") apiChild?.kill("SIGTERM");
+    else {
+      killProcessTree(apiChild);
+      killProcessTree(webChild);
+    }
   };
 
   if (!config.manageServices) {
@@ -142,7 +143,7 @@ export function startManagedServices(
       const child = spawn(options.execPath ?? process.execPath, [bundleServerPath], {
         cwd: userDataDir,
         detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
         env: {
           ...process.env,
           ELECTRON_RUN_AS_NODE: "1",
@@ -157,49 +158,35 @@ export function startManagedServices(
       });
       apiChild = child;
 
-      const origin = await new Promise<string>((resolveReady, rejectReady) => {
-        let settled = false;
-        const finishError = (message: string) => {
-          if (settled) return;
-          settled = true;
-          rejectReady(new Error(message));
-        };
-
-        child.stdout?.on("data", (chunk: Buffer) => {
-          const text = chunk.toString("utf8");
-          process.stdout.write(text);
-          for (const line of appendLines(logs, text)) {
-            const parsed = parseServerReadyOrigin(line);
-            if (parsed && !settled) {
-              settled = true;
-              resolveReady(parsed);
-            }
-          }
-        });
-
-        child.stderr?.on("data", (chunk: Buffer) => {
-          const text = chunk.toString("utf8");
-          process.stderr.write(text);
-          appendLines(logs, text);
-        });
-
-        child.once("error", (err) => {
-          finishError(`Failed to start server process: ${err.message}`);
-        });
-
-        child.once("exit", (code, signal) => {
-          const tail = logs.slice(-8).join("\n");
-          finishError(
-            `Server exited before becoming ready (code=${code ?? "null"}, signal=${signal ?? "null"})${tail ? `\n${tail}` : ""}`,
-          );
-        });
+      child.stdout?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        process.stdout.write(text);
+        appendLines(logs, text);
       });
-
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        process.stderr.write(text);
+        appendLines(logs, text);
+      });
+      const port: unknown = await Promise.race([
+        once(child, "message", { signal: AbortSignal.timeout(45_000) }).then(([port]) => port),
+        once(child, "exit").then(([code, signal]) => {
+          const tail = logs.slice(-8).join("\n");
+          throw new Error(`Bundled API exited before becoming ready (${code ?? signal}).\n${tail}`);
+        }),
+      ]);
+      if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("Bundled API returned an invalid port.");
+      }
+      const origin = `http://127.0.0.1:${port}`;
       await waitForHttpOk(healthUrl(config, origin), { timeoutMs: 30_000, fetchImpl });
       return { apiOrigin: origin, webOrigin: origin };
     };
 
-    readyPromise = bootPackaged();
+    readyPromise = bootPackaged().catch((error: unknown) => {
+      stop();
+      throw error;
+    });
     return {
       get api() {
         return apiChild;

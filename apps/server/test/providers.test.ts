@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "vitest";
@@ -129,6 +129,20 @@ test("本地配置文件持久化与 clearProviderOverride 清理", () => {
 
     clearProviderOverride();
     assert.equal(providerConfigStatus().credential, "absent");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("配置无法落盘时保留上次生效的模型", () => {
+  const dir = mkdtempSync(join(tmpdir(), "luup-config-failure-"));
+  try {
+    const blocked = join(dir, "file");
+    writeFileSync(blocked, "");
+    configureProviderStore({ path: join(blocked, "provider.json") });
+    const before = providerConfigStatus();
+    assert.throws(() => setProviderOverride({ modelId: "unsaved" }));
+    assert.deepEqual(providerConfigStatus(), before);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

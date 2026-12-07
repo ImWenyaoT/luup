@@ -12,8 +12,10 @@ export async function discoverMcpTools(ctx: DynamicContext) {
       const remote = await openEnabledMcpSession();
       try {
         return await Promise.all(
-          Object.entries(remote.tools).map(async ([name, { definition }]) => ({
+          Object.entries(remote.tools).map(async ([name, { definition, serverId, locator }]) => ({
             name,
+            serverId,
+            locator,
             description: typeof definition.description === "string" ? definition.description : name,
             schema: await asSchema(definition.inputSchema).jsonSchema,
           })),
@@ -24,16 +26,16 @@ export async function discoverMcpTools(ctx: DynamicContext) {
     }),
   );
   return Object.fromEntries(
-    catalog.map(({ name, description, schema }) => [
+    catalog.map(({ name, description, schema, serverId, locator }) => [
       name,
       defineTool({
         description,
         inputSchema: schema,
         execute: (input, toolCtx) =>
           withAssignment("web", toolCtx, async ({ freeze }) => {
-            const remote = await openEnabledMcpSession();
+            const remote = await openEnabledMcpSession({ serverId });
             try {
-              const source = remote.tools[name];
+              const source = Object.values(remote.tools).find((tool) => tool.locator === locator);
               if (!source?.definition.execute) throw new Error("MCP tool is no longer available");
               const result = await source.definition.execute(input, {
                 toolCallId: toolCtx.callId,

@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 import { newId, nowIso } from "../domain.ts";
 import type { ResearchRunner, RunResearchResult } from "../eve-client.ts";
 import { extractFollowUps, mintPaperDraft } from "./paper.ts";
@@ -62,8 +64,8 @@ export class ResearchMill {
     const seeds = input.seedQuestions.map((q) => q.trim()).filter(Boolean);
     if (!topic) throw new Error("empty_topic");
     if (seeds.length === 0) throw new Error("empty_seeds");
-    if (input.targetPapers < 1) throw new Error("invalid_target_papers");
-    if (input.maxTickets < 1) throw new Error("invalid_max_tickets");
+    if (!Number.isSafeInteger(input.targetPapers) || input.targetPapers < 1) throw new Error("invalid_target_papers");
+    if (!Number.isSafeInteger(input.maxTickets) || input.maxTickets < 1) throw new Error("invalid_max_tickets");
 
     const at = nowIso(this.#clock);
     const seen = new Set<string>();
@@ -138,7 +140,10 @@ export class ResearchMill {
         const next = this.#takeNextAgendaItem();
         if (!next) {
           const refill = `Continue research on: ${this.#snapshot.agenda.topic}. Propose the next concrete experiment or claim to verify (ticket ${this.#snapshot.ticketsStarted + 1}).`;
-          this.#enqueueAgenda(refill, "follow_up");
+          if (!this.#enqueueAgenda(refill, "follow_up")) {
+            this.#finish("exhausted");
+            return;
+          }
           continue;
         }
 
@@ -165,6 +170,7 @@ export class ResearchMill {
           continue;
         }
 
+        if (signal.aborted) break;
         const verified = result.ticket.status === "verified";
         let paper: PaperDraft | null = null;
         if (verified) {
@@ -198,7 +204,7 @@ export class ResearchMill {
         }
         if (this.#tickDelayMs > 0) {
           try {
-            await delay(this.#tickDelayMs, signal);
+            await delay(this.#tickDelayMs, undefined, { signal });
           } catch {
             this.#finish("stopped");
             return;
@@ -288,19 +294,4 @@ function emptySnapshot(clock: () => Date): MillSnapshot {
     finishedAt: null,
     lastError: null,
   };
-}
-
-function delay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-      return;
-    }
-    const t = setTimeout(resolve, ms);
-    const onAbort = () => {
-      clearTimeout(t);
-      reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

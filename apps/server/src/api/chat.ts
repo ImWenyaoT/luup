@@ -5,7 +5,7 @@ import { providerConfigStatus } from "../seams/providers.ts";
 
 import { researchResponse, type AutoresearchChatDeps } from "../autoresearch/chat.ts";
 import { sendEveTurn, scopeSchema, type ChatHistory } from "../autoresearch/eve-client.ts";
-import { researchIntent, requestResearchChoice } from "./research-intent.ts";
+import { messageText, researchIntent, requestResearchChoice } from "./research-intent.ts";
 
 import { documentsSchema } from "../autoresearch/tools/documents.ts";
 
@@ -25,18 +25,13 @@ export async function handleChat(request: Request, body: unknown, deps: Autorese
   const { runtime } = deps;
   const parsed = chatBody.safeParse(body);
   if (!parsed.success) return new Response("消息格式无效。", { status: 422 });
-  const messages = parsed.data.messages.map(({ role, parts }) => ({
-    role,
-    content: parts
-      .filter((part) => part.type === "text")
-      .map((part) => part.text ?? "")
-      .join(""),
-  }));
+  const { messages } = parsed.data;
   const last = messages.at(-1);
-  if (last?.role !== "user" || !last.content.trim()) return new Response("请输入消息。", { status: 422 });
+  const text = last?.role === "user" ? messageText(last) : "";
+  if (!text.trim()) return new Response("请输入消息。", { status: 422 });
 
   const docs = parsed.data.documents ?? [];
-  const research = researchIntent(parsed.data.messages) ?? (docs.length ? { question: last.content } : null);
+  const research = researchIntent(messages, docs.length > 0);
   if (research && "choices" in research) {
     const choices =
       docs.length && !research.choices.topic
@@ -60,10 +55,10 @@ export async function handleChat(request: Request, body: unknown, deps: Autorese
   }
   if (research) return researchResponse(request, deps, research.question, docs);
 
-  const history: ChatHistory = messages
-    .slice(0, -1)
-    .filter((m) => m.content.trim())
-    .map((m) => ({ role: m.role, text: m.content }));
+  const history: ChatHistory = messages.slice(0, -1).flatMap((message) => {
+    const text = messageText(message);
+    return text.trim() ? [{ role: message.role, text }] : [];
+  });
   return createUIMessageStreamResponse({
     stream: createUIMessageStream({
       onError: () => "Eve 暂时无法回复，请检查服务与模型设置后重试。",
@@ -72,7 +67,7 @@ export async function handleChat(request: Request, body: unknown, deps: Autorese
         writer.write({ type: "text-start", id: "reply" });
         const textParts = new Set<string>();
         let hasText = false;
-        const result = await sendEveTurn(last.content, {
+        const result = await sendEveTurn(text, {
           mode: runtime,
           intent: "chat",
           history,

@@ -48,34 +48,24 @@ export function ChatWorkspace() {
         modelLabel={config?.runtime === "deterministic" ? "本地预览" : config?.model_id}
       >
         {tabs.map((tab) => (
-          <Activity key={tab.id} mode={activeId === tab.id ? "visible" : "hidden"}>
-            <VStack
-              role="tabpanel"
-              id={"panel-" + tab.id}
-              aria-labelledby={"tab-" + tab.id}
-              height="100%"
-              data-luup-chat=""
-            >
-              <ChatEditor
-                id={tab.id}
-                settingsOpen={settingsOpen}
-                onOutput={(text) => {
-                  const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-                  setTabs((prev) =>
-                    prev.map((item) =>
-                      item.id === tab.id
-                        ? { ...item, output: [...(item.output ?? []).slice(-99), { time, text }] }
-                        : item,
-                    ),
-                  );
-                }}
-                onFirstMessage={(text) => {
-                  const title = Array.from(text.replace(/\s+/g, " ").trim()).slice(0, 32).join("");
-                  setTabs((prev) => prev.map((item) => (item.id === tab.id ? { ...item, title } : item)));
-                }}
-              />
-            </VStack>
-          </Activity>
+          <ChatEditor
+            key={tab.id}
+            id={tab.id}
+            active={activeId === tab.id}
+            settingsOpen={settingsOpen}
+            onOutput={(text) => {
+              const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+              setTabs((prev) =>
+                prev.map((item) =>
+                  item.id === tab.id ? { ...item, output: [...(item.output ?? []).slice(-99), { time, text }] } : item,
+                ),
+              );
+            }}
+            onFirstMessage={(text) => {
+              const title = Array.from(text.replace(/\s+/g, " ").trim()).slice(0, 32).join("");
+              setTabs((prev) => prev.map((item) => (item.id === tab.id ? { ...item, title } : item)));
+            }}
+          />
         ))}
       </ChatShell>
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
@@ -85,11 +75,13 @@ export function ChatWorkspace() {
 
 function ChatEditor({
   id,
+  active,
   settingsOpen,
   onFirstMessage,
   onOutput,
 }: {
   id: string;
+  active: boolean;
   settingsOpen: boolean;
   onFirstMessage: (text: string) => void;
   onOutput: (text: string) => void;
@@ -98,7 +90,7 @@ function ChatEditor({
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
-        api: "/api/chat",
+        api: api.baseUrl + "/api/chat",
         headers: (): Record<string, string> => {
           const token = api.getToken();
           return token ? { Authorization: `Bearer ${token}` } : {};
@@ -121,32 +113,62 @@ function ChatEditor({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const lastDocuments = useRef<ResearchDocument[]>([]);
-  function submit(text: string) {
-    if (busy || uploading) return;
-    if (messages.length === 0) onFirstMessage(text);
-    onOutput("已提交消息");
-    lastDocuments.current = attachments.map((item) => item.document);
-    void sendMessage({ text }, { body: { documents: lastDocuments.current } });
+  const inFlight = useRef<"turn" | AbortController | null>(null);
+  useEffect(
+    () => () => {
+      if (inFlight.current instanceof AbortController) inFlight.current.abort();
+    },
+    [],
+  );
+  function startUpload() {
+    if (inFlight.current) return;
+    const upload = new AbortController();
+    inFlight.current = upload;
+    setUploading(true);
+    return upload;
+  }
+  function finishUpload() {
+    inFlight.current = null;
+    setUploading(false);
+  }
+  async function send(text?: string) {
+    if (inFlight.current) return;
+    inFlight.current = "turn";
+    try {
+      if (text === undefined) {
+        onOutput("正在重试");
+        await regenerate({ body: { documents: lastDocuments.current } });
+        return;
+      }
+
+      if (messages.length === 0) onFirstMessage(text);
+      onOutput("已提交消息");
+      lastDocuments.current = attachments.map((item) => item.document);
+      await sendMessage({ text }, { body: { documents: lastDocuments.current } });
+    } finally {
+      inFlight.current = null;
+    }
   }
   const [draft, setDraft] = useState("");
   const inputRef = useRef<ChatComposerInputHandle>(null);
   const empty = messages.length === 0 && !error;
   useEffect(() => {
-    if (!busy && !settingsOpen && document.activeElement === document.body) inputRef.current?.focus();
-  }, [busy, empty, settingsOpen]);
+    if (active && !busy && !settingsOpen && document.activeElement === document.body) inputRef.current?.focus();
+  }, [active, busy, empty, settingsOpen]);
 
   const composer = (
     <ChatComposer
       value={draft}
       onChange={setDraft}
-      onSubmit={submit}
+      onSubmit={(text) => void send(text)}
       footerActions={
         <ResearchAttachments
           attachments={attachments}
           onChange={setAttachments}
           busy={busy}
           uploading={uploading}
-          onUploading={setUploading}
+          startUpload={startUpload}
+          finishUpload={finishUpload}
         />
       }
       onStop={() => void stop()}
@@ -165,29 +187,28 @@ function ChatEditor({
   );
 
   return (
-    <>
-      {empty ? (
-        <ChatLanding
-          composer={composer}
-          onSuggestion={(prompt) => {
-            setDraft(prompt);
-            inputRef.current?.focus();
-          }}
-        />
-      ) : (
-        <ChatConversation
-          messages={messages}
-          composer={composer}
-          busy={busy}
-          pending={status === "submitted"}
-          error={error}
-          onChoice={submit}
-          onRetry={() => {
-            onOutput("正在重试");
-            void regenerate({ body: { documents: lastDocuments.current } });
-          }}
-        />
-      )}
-    </>
+    <Activity mode={active ? "visible" : "hidden"}>
+      <VStack role="tabpanel" id={"panel-" + id} aria-labelledby={"tab-" + id} height="100%" data-luup-chat="">
+        {empty ? (
+          <ChatLanding
+            composer={composer}
+            onSuggestion={(prompt) => {
+              setDraft(prompt);
+              inputRef.current?.focus();
+            }}
+          />
+        ) : (
+          <ChatConversation
+            messages={messages}
+            composer={composer}
+            busy={busy}
+            pending={status === "submitted"}
+            error={error}
+            onChoice={(text) => void send(text)}
+            onRetry={() => void send()}
+          />
+        )}
+      </VStack>
+    </Activity>
   );
 }

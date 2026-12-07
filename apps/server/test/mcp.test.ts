@@ -239,3 +239,34 @@ test("Eve 看到另一个进程保存的 MCP 启用、修改和删除", async ()
   runInApi('api.deleteMcpServer("new");');
   assert.equal(getMcpServer("new"), null);
 });
+
+test("执行已选 MCP 时只连接目标服务，超时后才打开的客户端仍会关闭", async () => {
+  for (const id of ["quick", "delayed"])
+    createMcpServer({ id, name: id, transport: "http", url: "https://example.org/mcp" });
+  const invoked: string[] = [];
+  let openLate!: () => void;
+  let onClose!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    openLate = resolve;
+  });
+  const closed = new Promise<void>((resolve) => {
+    onClose = resolve;
+  });
+  const factory: McpClientFactory = async ({ id }) => {
+    invoked.push(id);
+    if (id === "delayed") await opened;
+    return {
+      tools: async () => ({}),
+      close: async () => {
+        if (id === "delayed") onClose();
+      },
+    };
+  };
+  const target = await openEnabledMcpSession({ serverId: "quick", clientFactory: factory });
+  assert.deepEqual(invoked, ["quick"]);
+  await target.close();
+  const result = await probeMcpServer("delayed", { clientFactory: factory, timeoutMs: 5 });
+  assert.equal(result?.ok, false);
+  openLate();
+  await closed;
+});

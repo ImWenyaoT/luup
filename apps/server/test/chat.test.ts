@@ -70,6 +70,10 @@ test("不明确的研究先选范围，选择、自由输入与普通消息分�
   });
   expect(researchIntent([previous, user("只看训练数据")])).toEqual({ question: "低光增强\n研究角度：只看训练数据" });
   expect(researchIntent([previous, user("第一个")])).toEqual(researchIntent([previous, user(choices.options[0]!)]));
+  expect(researchIntent([previous, user("取消")], true)).toBeNull();
+  expect(researchIntent([previous, user("请帮我核实 JPEG 是否保留透明度？")])).toEqual({
+    question: "JPEG 是否保留透明度？",
+  });
   expect(researchIntent([user("研究生怎么写周报？")])).toBeNull();
   expect(researchIntent([user("请帮我核实 Zero-DCE 是否需要成对数据？")])).toEqual({
     question: "Zero-DCE 是否需要成对数据？",

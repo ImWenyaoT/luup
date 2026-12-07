@@ -30,12 +30,7 @@ export function mintPaperDraft(ticket: ResearchTicket, clock: () => Date = () =>
     "",
     "## Worker Findings",
     "",
-    ...ticket.assignments
-      .filter((a) => a.role !== "critic")
-      .map((a) => {
-        const summary = a.report?.summary?.slice(0, 3000) ?? (a.error ? `(failed: ${a.error})` : "(no report)");
-        return `### ${a.role}\n\n${summary}`;
-      }),
+    ticket.deliveryText ?? "",
     "",
     "## Independent Critique & Limitations",
     "",

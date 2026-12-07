@@ -51,7 +51,10 @@ export type McpClientFactory = (server: McpServerConfig, abortSignal?: AbortSign
 export type McpToolSession = {
   loadedServers: Array<{ id: string; name: string; toolCount: number }>;
   warnings: string[];
-  tools: Record<string, { definition: ToolSet[string]; title: string; locator: string; url: string | null }>;
+  tools: Record<
+    string,
+    { serverId: string; definition: ToolSet[string]; title: string; locator: string; url: string | null }
+  >;
   close(): Promise<void>;
 };
 
@@ -379,26 +382,40 @@ async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeout
   }
 }
 
-export async function probeMcpServer(
-  id: string,
-  deps: { clientFactory?: McpClientFactory; timeoutMs?: number } = {},
-): Promise<McpProbeResult | null> {
-  const server = getMcpServer(id);
-  if (!server) return null;
-  const clientFactory = deps.clientFactory ?? defaultMcpClientFactory;
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const startedAt = Date.now();
-  let client: McpClientLike | null = null;
+type McpConnectionOptions = { clientFactory?: McpClientFactory; timeoutMs?: number };
+
+async function openMcpServer(server: McpServerConfig, options: McpConnectionOptions) {
+  const create = options.clientFactory ?? defaultMcpClientFactory;
+  let client: McpClientLike | undefined;
   try {
     const tools = await withTimeout(async (signal) => {
-      client = await clientFactory(server, signal);
-      return client.tools();
-    }, timeoutMs);
-    return {
-      ok: true,
-      tools: Object.keys(tools).sort(),
-      latencyMs: Date.now() - startedAt,
-    };
+      const opened = await create(server, signal);
+      // Some transports finish opening after cancellation and still need closing.
+      if (signal.aborted) {
+        await opened.close();
+        signal.throwIfAborted();
+      }
+      client = opened;
+      return opened.tools();
+    }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    return { server, client: client!, tools };
+  } catch (error) {
+    await client?.close().catch(() => {});
+    throw error;
+  }
+}
+
+export async function probeMcpServer(id: string, deps: McpConnectionOptions = {}): Promise<McpProbeResult | null> {
+  const server = getMcpServer(id);
+  if (!server) return null;
+  const startedAt = Date.now();
+  try {
+    const opened = await openMcpServer(server, deps);
+    try {
+      return { ok: true, tools: Object.keys(opened.tools).sort(), latencyMs: Date.now() - startedAt };
+    } finally {
+      await opened.client.close().catch(() => {});
+    }
   } catch (error) {
     return {
       ok: false,
@@ -406,14 +423,6 @@ export async function probeMcpServer(
       latencyMs: Date.now() - startedAt,
       error: error instanceof Error ? error.message : String(error),
     };
-  } finally {
-    if (client) {
-      try {
-        await (client as McpClientLike).close();
-      } catch {
-        /* ignore close failure during probe */
-      }
-    }
   }
 }
 
@@ -437,50 +446,12 @@ export function summarizeMcpResult(raw: unknown): string {
   }
 }
 
-type OpenedMcpEntry = {
-  server: McpServerConfig;
-  client: McpClientLike;
-  tools: ToolSet;
-};
-
 export async function openEnabledMcpSession(
-  deps: { clientFactory?: McpClientFactory; timeoutMs?: number } = {},
+  deps: McpConnectionOptions & { serverId?: string } = {},
 ): Promise<McpToolSession> {
-  const enabled = listMcpServers().filter((s) => s.enabled);
-  if (enabled.length === 0) {
-    return {
-      loadedServers: [],
-      warnings: [],
-      tools: {},
-      close: async () => {},
-    };
-  }
-
-  const clientFactory = deps.clientFactory ?? defaultMcpClientFactory;
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const settled = await Promise.allSettled(
-    enabled.map(async (server): Promise<OpenedMcpEntry> => {
-      let client: McpClientLike | null = null;
-      try {
-        const tools = await withTimeout(async (signal) => {
-          client = await clientFactory(server, signal);
-          return client.tools();
-        }, timeoutMs);
-        return { server, client: client!, tools };
-      } catch (error) {
-        if (client) {
-          try {
-            await (client as McpClientLike).close();
-          } catch {
-            /* ignore close failure on aborted connect */
-          }
-        }
-        throw error;
-      }
-    }),
-  );
-
-  const opened: OpenedMcpEntry[] = [];
+  const enabled = listMcpServers().filter((s) => s.enabled && (deps.serverId === undefined || s.id === deps.serverId));
+  const settled = await Promise.allSettled(enabled.map((server) => openMcpServer(server, deps)));
+  const opened: Awaited<ReturnType<typeof openMcpServer>>[] = [];
   const warnings: string[] = [];
   for (let i = 0; i < enabled.length; i += 1) {
     const server = enabled[i]!;
@@ -505,6 +476,7 @@ export async function openEnabledMcpSession(
     for (const [name, definition] of Object.entries(entry.tools)) {
       if (!definition.execute) continue;
       tools[sanitizeToolName(entry.server.id, name, usedNames)] = {
+        serverId: entry.server.id,
         definition,
         title: entry.server.name + " · " + name,
         locator: "mcp:" + entry.server.id + "/" + name,

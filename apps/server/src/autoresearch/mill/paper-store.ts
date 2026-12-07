@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { PaperDraft } from "./types.ts";
@@ -23,7 +23,13 @@ export function createFsPaperStore(rootDir: string = join(process.cwd(), "output
         "---",
         "",
       ].join("\n");
-      writeFileSync(path, `${frontmatter}${paper.bodyMarkdown}\n`, "utf8");
+      const temporary = path + "." + crypto.randomUUID() + ".tmp";
+      try {
+        writeFileSync(temporary, `${frontmatter}${paper.bodyMarkdown}\n`, { flag: "wx" });
+        renameSync(temporary, path);
+      } finally {
+        rmSync(temporary, { force: true });
+      }
       return { path };
     },
   };

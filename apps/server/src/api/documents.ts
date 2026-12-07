@@ -1,4 +1,4 @@
-import { documentSchema } from "../autoresearch/tools/documents.ts";
+import { documentSchema, maxDocumentChars, maxDocumentPages } from "../autoresearch/tools/documents.ts";
 
 import { problemResponse } from "./problem-details.ts";
 
@@ -45,24 +45,41 @@ export async function extractDocument(body: unknown, request?: Request): Promise
   if (!(file instanceof File)) return fail("invalid_document", "请选择一个文件。");
   if (file.size > maxFileBytes) return fail("document_too_large", "单个文件最多 16 MB。", 413);
   if (!file.name.trim() || file.name.length > 250) return fail("invalid_document", "请选择有效的文件名。");
+  const tooLong = () => fail("document_too_long", "文件超过文本容量，请按章节拆分。");
   try {
     let pages: string[];
     if (/\.pdf$/i.test(file.name)) {
-      const { getDocumentProxy, extractText } = await import("unpdf");
+      const { getDocumentProxy } = await import("unpdf");
       const pdf = await getDocumentProxy(new Uint8Array(await file.arrayBuffer()));
       try {
-        if (pdf.numPages > 400) return fail("document_too_long", "单个文件最多 400 页。");
-        pages = (await extractText(pdf, { mergePages: false })).text;
+        if (pdf.numPages > maxDocumentPages) return fail("document_too_long", "单个文件最多 400 页。");
+        pages = [];
+        let chars = 0;
+        for (let number = 1; number <= pdf.numPages; number++) {
+          const page = await pdf.getPage(number);
+          const text: string[] = [];
+          for (const item of (await page.getTextContent()).items) {
+            if (!("str" in item)) continue;
+            const piece = item.hasEOL ? item.str + "\n" : item.str;
+            chars += piece.length;
+            if (chars > maxDocumentChars) return tooLong();
+            text.push(piece);
+          }
+          pages.push(text.join(""));
+        }
       } finally {
         await pdf.loadingTask.destroy();
       }
     } else if (/\.(md|txt)$/i.test(file.name)) {
-      pages = (await file.text()).split("\f");
+      // Three UTF-8 bytes per UTF-16 code unit, plus an optional BOM.
+      if (file.size > 3 * (maxDocumentChars + maxDocumentPages - 1) + 3) return tooLong();
+      pages = (await file.text()).split("\f", maxDocumentPages + 1);
+      if (pages.length > maxDocumentPages) return tooLong();
     } else return fail("unsupported_document", "支持 PDF、TXT 和 Markdown 文件。");
     if (!pages.some((page) => page.trim()))
       return fail("empty_document", "没有提取到正文。扫描版 PDF 需要先做文字识别。");
     const parsed = documentSchema.safeParse({ name: file.name, pages });
-    return parsed.success ? Response.json(parsed.data) : fail("document_too_long", "文件超过文本容量，请按章节拆分。");
+    return parsed.success ? Response.json(parsed.data) : tooLong();
   } catch {
     return fail("invalid_document", "无法读取文件，请检查文件是否损坏或加密。");
   }

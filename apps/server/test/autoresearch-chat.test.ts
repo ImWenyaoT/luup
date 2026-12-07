@@ -64,6 +64,14 @@ test("独立研究入口校验空问题与实时凭据", async () => {
     body: JSON.stringify({ messages: [] }),
   });
   assert.equal(emptyMsgRes.status, 422);
+  for (const messages of [[null], [{ role: "user", parts: [null] }], [{ role: "user", parts: "not an array" }]]) {
+    const res = await fetch(`${detServer.url.origin}/api/autoresearch/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages }),
+    });
+    assert.equal(res.status, 422);
+  }
 
   const liveServer = createApp({ store, runtime: "live" });
   await liveServer.ready;

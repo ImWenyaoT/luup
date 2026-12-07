@@ -28,7 +28,6 @@ export {
   configureProviderStore,
   createLanguageModel,
   providerConfigStatus,
-  providerConfigVersion,
   resolveModelId,
   setProviderOverride,
   type ProviderCredential,

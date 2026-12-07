@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, test } from "vitest";
 
 import { loadDesktopConfig } from "../src/config.js";
-import { parseServerReadyOrigin, startManagedServices, waitForHttpOk } from "../src/services.js";
+import { startManagedServices, waitForHttpOk } from "../src/services.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -20,14 +20,6 @@ test("manageServices=0 时不拉起子进程", () => {
   assert.equal(managed.api, null);
   assert.equal(managed.web, null);
   managed.stop();
-});
-
-test("parseServerReadyOrigin 解析服务端就绪地址", () => {
-  assert.equal(
-    parseServerReadyOrigin("luup api http://127.0.0.1:51234/ · runtime=deterministic（不花钱）"),
-    "http://127.0.0.1:51234",
-  );
-  assert.equal(parseServerReadyOrigin("unrelated log line"), null);
 });
 
 test("waitForHttpOk 对立即成功的 URL 返回，超时则报错", async () => {
@@ -60,10 +52,10 @@ test("packaged 模式拉起单源子进程、解析动态端口并可干净停�
   writeFileSync(
     path.join(serverDir, "server.mjs"),
     [
-      'console.log("luup api http://127.0.0.1:54321 · runtime=" + process.env.LUUP_RUNTIME);',
       'console.log("db=" + process.env.LUUP_DATABASE);',
       "setInterval(() => {}, 1000);",
       'process.on("SIGTERM", () => process.exit(0));',
+      "process.send(54321);",
     ].join("\n"),
     "utf8",
   );

@@ -1,4 +1,6 @@
-import { createUIMessageStream, createUIMessageStreamResponse, type UIMessage } from "ai";
+import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
+
+import { z } from "zod";
 
 import { providerConfigStatus } from "../seams/providers.ts";
 import type { ResearchDocument } from "./tools/documents.ts";
@@ -8,30 +10,19 @@ import type { AutoresearchStore } from "./store/sqlite.ts";
 
 export type AutoresearchChatDeps = { store: AutoresearchStore; runtime: RuntimeMode };
 
-function lastUserText(messages: UIMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (!message || message.role !== "user") continue;
-    const parts = message.parts ?? [];
-    const text = parts
-      .filter(
-        (p): p is { type: "text"; text: string } =>
-          p.type === "text" && typeof (p as { text?: unknown }).text === "string",
-      )
-      .map((p) => p.text)
-      .join("\n")
-      .trim();
-    if (text) return text;
-  }
-  return "";
-}
+const legacyMessages = z.array(
+  z.object({
+    role: z.string(),
+    parts: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
+  }),
+);
 
 function conversationDelivery(ticket: ResearchTicket, runtime: "live" | "deterministic"): string {
   if (runtime === "deterministic") return "本地预览已通过 Eve 运行检索和独立审查，本次没有获取外部证据。";
   const critique = ticket.critiques.at(-1);
   const answer =
     ticket.status === "verified"
-      ? ticket.deliveryText?.split("\n---\n[host-gate]")[0]
+      ? ticket.deliveryText?.replace(/\n+---\n\[host-gate\] verified[^\n]*$/, "")
       : [
           "目前的证据还不足以交付结论。",
           critique?.rationale,
@@ -40,8 +31,9 @@ function conversationDelivery(ticket: ResearchTicket, runtime: "live" | "determi
           .filter(Boolean)
           .join("\n\n");
   const sources = ticket.evidence.map((hit) => {
-    const url = hit.url && /^https?:\/\//i.test(hit.url) ? hit.url : "";
-    return "- " + hit.evidenceId + " · " + hit.title + (url ? " <" + encodeURI(url).replace(/>/g, "%3E") + ">" : "");
+    const source = hit.url ? URL.parse(hit.url) : null;
+    const url = source?.protocol === "http:" || source?.protocol === "https:" ? source.href : "";
+    return "- " + hit.evidenceId + " · " + hit.title + (url ? " <" + url.replace(/>/g, "%3E") + ">" : "");
   });
   return [answer, sources.length ? "本次取得的来源\n\n" + sources.join("\n") : ""].filter(Boolean).join("\n\n");
 }
@@ -80,7 +72,17 @@ export async function handleAutoresearchChat(
     return Response.json({ error: "messages_required" }, { status: 422 });
   }
 
-  const question = lastUserText(messages as UIMessage[]);
+  const parsed = legacyMessages.safeParse(messages);
+  if (!parsed.success) return Response.json({ error: "invalid_messages" }, { status: 422 });
+  // The compatibility route accepts a trailing non-user message and uses the last nonempty question.
+  const question = parsed.data
+    .findLast(
+      (message) => message.role === "user" && message.parts?.some((part) => part.type === "text" && part.text?.trim()),
+    )
+    ?.parts?.filter((part) => part.type === "text")
+    .map((part) => part.text ?? "")
+    .join("\n")
+    .trim();
   if (!question) {
     return Response.json({ error: "empty_question" }, { status: 422 });
   }

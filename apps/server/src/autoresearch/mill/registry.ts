@@ -16,8 +16,7 @@ export type MillRegistryDeps = {
 function composePaperStore(fsStore: PaperStore, dbStore: AutoresearchStore): PaperStore {
   return {
     save(paper: PaperDraft) {
-      dbStore.savePaper(paper);
-      return fsStore.save(paper);
+      return dbStore.savePaper(paper, () => fsStore.save(paper));
     },
   };
 }
@@ -59,9 +58,10 @@ export class MillRegistry {
           dbStore.saveMillSnapshot(snapshot);
         },
       });
+    const snapshot = mill.start(input);
     this.#mill = mill;
     this.#restoredSnapshot = null;
-    return mill.start(input);
+    return snapshot;
   }
 
   async stop(): Promise<MillSnapshot | { status: "idle" }> {

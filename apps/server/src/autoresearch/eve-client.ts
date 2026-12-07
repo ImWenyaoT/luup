@@ -1,4 +1,6 @@
-import { Client, type SessionStreamEvent } from "eve/client";
+import { Client, type ClientSession, type SessionStreamEvent } from "eve/client";
+import { delivery as findDelivery, emptySessionView, foldEvents, reply, turn } from "eve/events";
+import type { Delivery } from "eve/sessions";
 import { z } from "zod";
 
 import type { ResearchTicket } from "./domain.ts";
@@ -28,27 +30,72 @@ export async function sendEveTurn(message: string, options: EveTurnOptions) {
     headers: { "X-Luup-Mode": options.mode, "X-Luup-Intent": options.intent },
   });
   const { signal } = options;
-  const { session } = await client.sessions.create({ signal });
+  const sendOptions = {
+    signal,
+    ...(options.history?.length ? { clientContext: { history: options.history } } : {}),
+    ...(options.intent === "scope" ? { outputSchema: scopeSchema } : {}),
+  };
+  // Research must bind the trusted question and attachments before Eve can run the first tool.
+  let session: ClientSession | undefined;
+  signal?.throwIfAborted();
   try {
-    signal?.throwIfAborted();
-    options.onSession?.(session.id);
-    const delivery = await session.send(message, {
-      signal,
-      ...(options.history?.length ? { clientContext: { history: options.history } } : {}),
-      ...(options.intent === "scope" ? { outputSchema: scopeSchema } : {}),
-    });
-    if (options.onEvent) {
-      for await (const event of delivery.stream({ signal })) options.onEvent(event);
+    let receipt: Delivery;
+    if (options.onSession) {
+      ({ session } = await client.sessions.create({ signal }));
+      signal?.throwIfAborted();
+      options.onSession(session.id);
+      receipt = await session.send(message, sendOptions);
+    } else {
+      // Keep the admission receipt even if the caller disconnects during the POST,
+      // so the finally block can cancel the turn Eve has just accepted.
+      ({ session, delivery: receipt } = await client.sessions.create({
+        message,
+        ...sendOptions,
+        signal: AbortSignal.timeout(15_000),
+      }));
     }
-    const result = await delivery.result({ signal });
+    signal?.throwIfAborted();
+    if (options.onEvent) {
+      const observed = await streamCompletedReply(receipt, options.onEvent, signal);
+      if (observed) return observed;
+    }
+    const result = await receipt.result({ signal });
     if (result.status === "cancelled") throw new DOMException("请求已取消", "AbortError");
     if (result.status !== "completed") throw new Error(result.error?.message ?? "Eve 未完成本次请求。");
-    return result;
+    return { reply: result.reply, data: result.data };
   } finally {
     // Each product request imports its own tab history, including edits and regenerations.
-    if (signal?.aborted) await session.cancel({ signal: AbortSignal.timeout(5000) }).catch(() => undefined);
-    await session.end({ signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+    if (signal?.aborted) await session?.cancel({ signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+    await session?.end({ signal: AbortSignal.timeout(5000) }).catch(() => undefined);
   }
+}
+
+// delivery.result() opens a second read of the journal. The successful streaming
+// path already has the same facts; let Eve project them in bounded batches.
+async function streamCompletedReply(
+  receipt: Delivery,
+  onEvent: NonNullable<EveTurnOptions["onEvent"]>,
+  signal?: AbortSignal,
+) {
+  let view = emptySessionView();
+  const batch: SessionStreamEvent[] = [];
+  for await (const event of receipt.stream({ signal })) {
+    onEvent(event);
+    batch.push(event);
+    if (batch.length === 128) {
+      view = foldEvents(view, batch);
+      batch.length = 0;
+    }
+  }
+  view = foldEvents(view, batch);
+  const settled = findDelivery(view, receipt.deliveryId);
+  const id = settled?.turnId;
+  if (!id || settled.outcome !== "handled" || turn(view, id)?.outcome !== "completed") return;
+  const parts = reply(view, id);
+  return {
+    reply: parts.flatMap((p) => (p.kind === "text" && typeof p.value === "string" ? [p.value] : [])).join("\n"),
+    data: parts.find((p) => p.kind === "result")?.value,
+  };
 }
 
 export type RunResearchResult = { ticket: ResearchTicket; deliveryText: string };
@@ -66,7 +113,10 @@ export async function runEveResearch(
 ): Promise<RunResearchResult> {
   let ticketId: string | undefined;
   const markInterrupted = () => {
-    if (ticketId) options.store.abortResearchTicket(ticketId);
+    if (ticketId) {
+      options.store.abortResearchTicket(ticketId);
+      ticketId = undefined;
+    }
   };
   options.abortSignal?.addEventListener("abort", markInterrupted, { once: true });
   try {
