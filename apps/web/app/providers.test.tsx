@@ -3,7 +3,6 @@ import { describe, expect, test } from "vitest";
 
 import { Providers } from "./providers";
 import { useApiClient } from "./providers/api";
-import { QueryProvider } from "./providers/query";
 
 describe("providers", () => {
   test("Providers 组合 Query + Api，子组件可取到 client", () => {
@@ -17,14 +16,5 @@ describe("providers", () => {
       </Providers>,
     );
     expect(screen.getByTestId("ok")).toHaveTextContent("ready");
-  });
-
-  test("QueryProvider 可注入外部 client", () => {
-    render(
-      <QueryProvider>
-        <span>child</span>
-      </QueryProvider>,
-    );
-    expect(screen.getByText("child")).toBeInTheDocument();
   });
 });

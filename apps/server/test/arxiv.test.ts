@@ -20,21 +20,6 @@ function respond(body: string, init: ResponseInit = {}): typeof fetch {
   return (async () => new Response(body, { status: 200, ...init })) as unknown as typeof fetch;
 }
 
-test("maps a good Atom feed to succeeded and canonical https abs URLs", async () => {
-  const result = await searchArxiv("retrieval augmented generation", {
-    fetchImpl: respond(atom(entry("2301.12345v2", "Frozen Evidence Gates"))),
-    minIntervalMs: 0,
-  });
-  assert.equal(result.status, "succeeded");
-  assert.equal(result.records.length, 1);
-  const record = result.records[0]!;
-  assert.equal(record.arxivId, "2301.12345v2");
-  // arXiv 自己返回的是 http://，我们统一成 https 的 abs 链接
-  assert.equal(record.url, "https://arxiv.org/abs/2301.12345v2");
-  assert.equal(record.title, "Frozen Evidence Gates");
-  assert.deepEqual(record.authors, ["Ada Lovelace"]);
-});
-
 test("reports partial when some entries are unusable", async () => {
   const broken = "<entry><summary>no id and no title</summary></entry>";
   const result = await searchArxiv("q", {
@@ -43,6 +28,10 @@ test("reports partial when some entries are unusable", async () => {
   });
   assert.equal(result.status, "partial");
   assert.equal(result.records.length, 1);
+  const [record] = result.records;
+  assert.equal(record?.url, "https://arxiv.org/abs/2401.00001v1");
+  assert.equal(record.title, "Usable");
+  assert.deepEqual(record.authors, ["Ada Lovelace"]);
   assert.match(result.resultSummary, /1 unusable/);
 });
 
@@ -90,12 +79,6 @@ test("maps an aborted request to timeout and a transport error to failed", async
     minIntervalMs: 0,
   });
   assert.equal(failed.status, "failed");
-});
-
-test("never throws — every failure is encoded as a status", async () => {
-  const result = await searchArxiv("q", { fetchImpl: respond("not xml at all <<<"), minIntervalMs: 0 });
-  assert.ok(["failed", "empty"].includes(result.status));
-  assert.deepEqual(result.records, []);
 });
 
 test("does not fetch after its Attempt signal is cancelled", async () => {

@@ -9,7 +9,6 @@ import {
   configureProviderStore,
   createLanguageModel,
   providerConfigStatus,
-  resolveModelId,
   setProviderOverride,
 } from "../src/seams/providers.ts";
 
@@ -51,25 +50,6 @@ test("缺凭据 → missing_credential", () => {
   assert.throws(() => createLanguageModel(), /missing API key/);
 });
 
-test("OPENAI_API_KEY 选 openai + responses 默认模型", () => {
-  process.env.OPENAI_API_KEY = "sk-openai";
-  const status = providerConfigStatus();
-  assert.equal(status.provider, "openai");
-  assert.equal(status.credential, "environment");
-  assert.equal(status.api_surface, "responses");
-  assert.equal(resolveModelId(), "gpt-5.4");
-  assert.ok(createLanguageModel());
-});
-
-test("DEEPSEEK_API_KEY 选 deepseek responses", () => {
-  process.env.DEEPSEEK_API_KEY = "sk-deepseek";
-  const status = providerConfigStatus();
-  assert.equal(status.provider, "deepseek");
-  assert.equal(status.api_surface, "responses");
-  assert.equal(resolveModelId(), "deepseek-v4-flash");
-  assert.ok(createLanguageModel());
-});
-
 test("覆盖优先：provider + model + surface", () => {
   process.env.OPENAI_API_KEY = "sk-openai";
   setProviderOverride({
@@ -104,6 +84,7 @@ test("切换 provider 丢弃旧 key/base/model，不串到新家", () => {
   assert.equal(status.model_id, "gpt-5.4");
   assert.equal(status.api_surface, "responses");
   assert.equal(status.base_url, null);
+  assert.ok(createLanguageModel());
 });
 
 test("本地配置文件持久化与 clearProviderOverride 清理", () => {

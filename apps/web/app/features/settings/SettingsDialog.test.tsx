@@ -4,7 +4,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { createApiClient } from "../../lib/api/client";
 import type { ConfigStatus } from "../../lib/types/wire";
 import { renderWithProviders } from "../../test-utils";
-import { SettingsDialog, SettingsTrigger } from "./SettingsDialog";
+import { ChatWorkspace } from "../chat/ChatWorkspace";
+import { SettingsDialog } from "./SettingsDialog";
 
 const mockConfig: ConfigStatus = {
   runtime: "deterministic",
@@ -30,21 +31,22 @@ function mockFetch(
 ) {
   return vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
-    if (path.includes("/api/auth/siwc/start") && init?.method === "POST") {
+    if (path === "/api/auth/siwc/start" && init?.method === "POST") {
       return respond(200, { authorize_url: "https://auth.example/siwc" });
     }
-    if (path.includes("/api/auth/siwc/logout") && init?.method === "POST") {
+    if (path === "/api/auth/siwc/logout" && init?.method === "POST") {
       return respond(200, { signed_in: false });
     }
-    if (path.includes("/api/auth/siwc")) {
+    if (path === "/api/auth/siwc/status" && (init?.method ?? "GET") === "GET") {
       return respond(200, siwc);
     }
-    if (init?.method === "PUT") {
+    if (path === "/api/config" && init?.method === "PUT") {
       const raw = typeof init.body === "string" ? init.body : "{}";
       const body = JSON.parse(raw) as ConfigStatus;
       return respond(200, { ...config, ...body, credential: "override" });
     }
-    return respond(200, config);
+    if (path === "/api/config" && (init?.method ?? "GET") === "GET") return respond(200, config);
+    throw new Error(`未预期的请求 ${init?.method ?? "GET"} ${path}`);
   });
 }
 
@@ -96,6 +98,7 @@ describe("SettingsDialog", () => {
       if (!putCall) throw new Error("expected PUT /api/config");
       const body = (putCall[1] as RequestInit).body;
       expect(putCall[0]).toBe("/api/config");
+      expect(new Headers(putCall[1]?.headers).has("authorization")).toBe(false);
       expect(typeof body).toBe("string");
       expect(JSON.parse(body as string)).toEqual({
         model_id: "qwen-new",
@@ -142,26 +145,18 @@ describe("SettingsDialog", () => {
     await waitFor(() => expect(screen.getByTestId("settings-model-id")).toHaveValue("gpt-5.4"));
     expect(screen.getByTestId("settings-base-url")).toHaveValue("");
     expect(screen.getByTestId("settings-provider")).toHaveValue("openai");
+    expect(screen.getByText(/OPENAI_API_KEY/)).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("save-settings"));
     expect(await screen.findByText("没有要保存的改动。")).toBeInTheDocument();
   });
 
-  test("关闭时不渲染", () => {
-    const client = clientFrom(vi.fn());
-    renderWithProviders(<SettingsDialog open={false} onOpenChange={vi.fn()} />, { client });
-    expect(screen.queryByTestId("settings-dialog")).not.toBeInTheDocument();
-  });
-
-  test("按 Escape 关闭并通过公开回调同步状态", async () => {
-    const fetchImpl = mockFetch();
-    const client = clientFrom(fetchImpl);
-    const onOpenChange = vi.fn();
-    renderWithProviders(<SettingsDialog open onOpenChange={onOpenChange} />, { client });
-
-    await waitFor(() => expect(screen.getByTestId("settings-dialog")).toBeInTheDocument());
+  test("从聊天页打开设置，按 Escape 关闭", async () => {
+    renderWithProviders(<ChatWorkspace />, { client: clientFrom(mockFetch()) });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(await screen.findByRole("dialog", { name: "系统与模型设置" })).toBeVisible();
     fireEvent.keyDown(document, { key: "Escape" });
-
-    expect(onOpenChange.mock.calls.at(-1)?.[0]).toBe(false);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   test("Sign in with ChatGPT 打开授权 URL", async () => {
@@ -215,16 +210,6 @@ describe("SettingsDialog", () => {
     expect(await screen.findByText(/已退出 ChatGPT 登录/)).toBeInTheDocument();
   });
 
-  test("SettingsTrigger 在有 config 时渲染", async () => {
-    const fetchImpl = mockFetch();
-    const client = clientFrom(fetchImpl);
-    const onOpen = vi.fn();
-    renderWithProviders(<SettingsTrigger onOpen={onOpen} />, { client });
-    await waitFor(() => expect(screen.getByTestId("open-settings")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("open-settings"));
-    expect(onOpen).toHaveBeenCalled();
-  });
-
   test("点击遮罩关闭", async () => {
     const fetchImpl = mockFetch();
     const client = clientFrom(fetchImpl);
@@ -233,15 +218,6 @@ describe("SettingsDialog", () => {
     await waitFor(() => expect(screen.getByTestId("settings-dialog")).toBeInTheDocument());
     fireEvent.mouseDown(screen.getByTestId("settings-dialog").parentElement!);
     expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  test("OpenAI provider 展示 SIWC 提示文案", async () => {
-    const fetchImpl = mockFetch({ ...mockConfig, provider: "openai", api_surface: "responses" });
-    const client = clientFrom(fetchImpl);
-    renderWithProviders(<SettingsDialog open onOpenChange={vi.fn()} />, { client });
-    await waitFor(() => expect(screen.getByTestId("settings-provider")).toHaveValue("openai"));
-    expect(screen.getByTestId("siwc-sign-in")).toHaveTextContent("Sign in with ChatGPT");
-    expect(screen.getByText(/OPENAI_API_KEY/)).toBeInTheDocument();
   });
 
   test("SIWC logout 失败展示错误", async () => {

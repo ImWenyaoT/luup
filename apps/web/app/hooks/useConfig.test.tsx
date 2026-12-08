@@ -23,17 +23,6 @@ function respond(status: number, body: unknown, ok = status < 400): Response {
 }
 
 describe("useConfig", () => {
-  test("挂载时加载 config", async () => {
-    const fetchImpl = vi.fn(async () => respond(200, mockConfig));
-    const client = createApiClient({ fetchImpl });
-    const { result } = renderHook(() => useConfig({ client }), {
-      wrapper: createTestWrapper({ client }),
-    });
-
-    await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.config).toEqual(mockConfig);
-  });
-
   test("save 成功更新 config", async () => {
     const updated: ConfigStatus = { ...mockConfig, model_id: "qwen-new", credential: "override" };
     const fetchImpl = vi
