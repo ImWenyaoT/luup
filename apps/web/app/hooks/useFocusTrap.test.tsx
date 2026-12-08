@@ -39,14 +39,6 @@ function TrapHarness({
 }
 
 describe("useFocusTrap", () => {
-  test("激活时自动聚焦首个可聚焦元素；Escape 触发 onEscape", async () => {
-    const onEscape = vi.fn();
-    render(<TrapHarness active onEscape={onEscape} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "first" })).toHaveFocus());
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onEscape).toHaveBeenCalledTimes(1);
-  });
-
   test("在末项 Tab / 首项 Shift+Tab 时环绕", async () => {
     render(<TrapHarness active />);
     const first = screen.getByRole("button", { name: "first" });

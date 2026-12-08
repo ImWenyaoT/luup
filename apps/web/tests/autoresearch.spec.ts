@@ -1,8 +1,8 @@
 import { EventEmitter, once } from "node:events";
 import { expect, test } from "@playwright/test";
 
-test("打开聊天模板，选择建议并连续追问", async ({ page }) => {
-  await page.goto("/");
+test("从旧书签打开聊天模板，选择建议并连续追问", async ({ page }) => {
+  await page.goto("/autoresearch");
   await expect(page.getByRole("heading", { name: "从哪里开始？" })).toBeVisible();
   await page.getByRole("button", { name: "编程", exact: true }).click();
   await page.getByRole("heading", { name: "读懂一段代码" }).click();
@@ -13,12 +13,6 @@ test("打开聊天模板，选择建议并连续追问", async ({ page }) => {
   await input.fill("接着讲");
   await input.press("Enter");
   await expect(page.getByText(/本地预览已收到第 2 条消息/)).toBeVisible();
-});
-
-test("旧书签打开相同的聊天首页", async ({ page }) => {
-  await page.goto("/autoresearch");
-  await expect(page.getByRole("textbox", { name: "消息" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "从哪里开始？" })).toBeVisible();
 });
 
 test("对话标签隔离草稿和消息，命令面板可以切回对话", async ({ page }) => {

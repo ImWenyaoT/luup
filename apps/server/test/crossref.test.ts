@@ -16,43 +16,23 @@ function respond(body: unknown, init: ResponseInit = {}): typeof fetch {
   return (async () => new Response(JSON.stringify(body), { status: 200, ...init })) as unknown as typeof fetch;
 }
 
-test("maps a Crossref result to a DOI-backed citable record", async () => {
-  const result = await searchCrossref("retrieval augmented generation", {
-    fetchImpl: respond({ message: { items: [work("10.1234/abcd", "Frozen Evidence Gates")] } }),
-    minIntervalMs: 0,
-  });
-  assert.equal(result.status, "succeeded");
-  const record = result.records[0]!;
-  assert.equal(record.doi, "10.1234/abcd");
-  assert.equal(record.url, "https://doi.org/10.1234/abcd");
-  assert.equal(record.published, "2024-3-1");
-  assert.deepEqual(record.authors, ["Ada Lovelace"]);
-});
-
-test("drops works without a DOI and reports partial", async () => {
+test("normalizes citable works and reports partial when DOIs are missing or invalid", async () => {
   const result = await searchCrossref("q", {
     fetchImpl: respond({
       message: {
-        items: [work("10.1234/ok", "Usable"), work("not-a-doi", "Malformed DOI"), { title: ["No DOI here"] }],
+        items: [work("10.1234%2FOK", "Usable"), work("not-a-doi", "Malformed DOI"), { title: ["No DOI here"] }],
       },
     }),
     minIntervalMs: 0,
   });
   assert.equal(result.status, "partial");
   assert.equal(result.records.length, 1);
-  assert.equal(result.records[0]?.doi, "10.1234/ok");
+  const [record] = result.records;
+  assert.equal(record?.doi, "10.1234/ok");
+  assert.equal(record.url, "https://doi.org/10.1234/ok");
+  assert.equal(record.published, "2024-3-1");
+  assert.deepEqual(record.authors, ["Ada Lovelace"]);
   assert.match(result.resultSummary, /2 unusable/);
-});
-
-test("canonicalizes encoded and mixed-case DOIs returned by Crossref", async () => {
-  const result = await searchCrossref("q", {
-    fetchImpl: respond({ message: { items: [work("10.1234%2FABC", "Canonical DOI")] } }),
-    minIntervalMs: 0,
-  });
-
-  assert.equal(result.status, "succeeded");
-  assert.equal(result.records[0]?.doi, "10.1234/abc");
-  assert.equal(result.records[0]?.url, "https://doi.org/10.1234/abc");
 });
 
 test("encodes every Crossref failure as a status instead of throwing", async () => {

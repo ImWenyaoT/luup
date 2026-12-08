@@ -75,34 +75,6 @@ function rejectedResult(question: string, n: number): RunResearchResult {
   return { ticket, deliveryText: ticket.deliveryText! };
 }
 
-test("ResearchMill：产量门达标才 completed", async () => {
-  let calls = 0;
-  const papers = createMemoryPaperStore();
-  const mill = new ResearchMill({
-    paperStore: papers,
-    async runResearch(question) {
-      calls += 1;
-      // 第 1 张拒，后两张过 → 目标 2 篇
-      if (calls === 1) return rejectedResult(question, calls);
-      return verifiedResult(question, calls);
-    },
-  });
-
-  mill.start({
-    topic: "pulsar formation",
-    seedQuestions: ["How do pulsars form?"],
-    targetPapers: 2,
-    maxTickets: 6,
-  });
-  const snap = await mill.waitUntilSettled();
-  assert.equal(snap.status, "completed");
-  assert.equal(snap.quantity.papersProduced, 2);
-  assert.equal(snap.quantity.ok, true);
-  assert.ok(snap.papers.every((p) => p.bodyMarkdown.includes("#")));
-  assert.equal(papers.files.size, 2);
-  assert.ok(calls >= 3);
-});
-
 test("ResearchMill：票用尽未达产量 → exhausted", async () => {
   const mill = new ResearchMill({
     async runResearch(question) {
@@ -132,7 +104,7 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
         onUpdate: (snap) => store.saveMillSnapshot(snap),
         async runResearch(question) {
           n += 1;
-          return verifiedResult(question, n);
+          return n === 1 ? rejectedResult(question, n) : verifiedResult(question, n);
         },
       }),
   });
@@ -153,8 +125,8 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
     body: JSON.stringify({
       topic: "quantum gravity phenomenology",
       seedQuestions: ["What near-term experiment constrains quantum gravity?"],
-      targetPapers: 1,
-      maxTickets: 3,
+      targetPapers: 2,
+      maxTickets: 4,
     }),
   });
   assert.equal(start.status, 202);
@@ -168,13 +140,14 @@ test("POST /api/autoresearch/mill/start 可启动并读到产量", async () => {
     const body = (await res.json()) as { status: string; quantity?: { papersProduced: number; ok: boolean } };
     status = body.status;
     if (status !== "running" && status !== "idle") {
-      assert.equal(body.quantity?.papersProduced, 1);
+      assert.equal(body.quantity?.papersProduced, 2);
       assert.equal(body.quantity?.ok, true);
       break;
     }
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(status, "completed");
+  assert.equal(n, 3);
 
   // 新 MillRegistry 读取同一 store 可恢复上次战役快照
   const restored = new MillRegistry({ runtime: "deterministic", store });

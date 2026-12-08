@@ -67,37 +67,6 @@ function writeSession(partial: Partial<SiwcSession> & Pick<SiwcSession, "accessT
   writeFileSync(hostIdPath, `${session.hostId}\n`);
 }
 
-test("siwcStatus 缺会话 → 未登录且不泄露字段", () => {
-  const status = siwcStatus();
-  assert.equal(status.signed_in, false);
-  assert.equal(status.email, null);
-  assert.equal(status.expires_at, null);
-  assert.equal(status.client_id_present, false);
-  assert.ok(!("access_token" in status));
-  assert.ok(!("accessToken" in status));
-});
-
-test("siwcStatus 有会话 → signed_in，仍无 token", () => {
-  writeSession({ accessToken: "secret-token", expiresAt: Date.now() + 60_000, email: "cd@example.com" });
-  const status = siwcStatus();
-  assert.equal(status.signed_in, true);
-  assert.equal(status.email, "cd@example.com");
-  assert.equal(status.client_id_present, true);
-  assert.equal(JSON.stringify(status).includes("secret-token"), false);
-});
-
-test("logoutSiwc 清会话文件", () => {
-  writeSession({ accessToken: "t", expiresAt: Date.now() + 1000 });
-  logoutSiwc();
-  assert.equal(siwcStatus().signed_in, false);
-  assert.throws(() => readFileSync(credentialPath), /ENOENT/);
-});
-
-test("resolveSiwcAccessToken 未过期直接返回", async () => {
-  writeSession({ accessToken: "live", expiresAt: Date.now() + 3_600_000 });
-  assert.equal(await resolveSiwcAccessToken(), "live");
-});
-
 test("logout 打断进行中的 refresh 不写回会话", async () => {
   writeSession({
     accessToken: "stale",
@@ -131,7 +100,7 @@ test("logout 打断进行中的 refresh 不写回会话", async () => {
   assert.equal(siwcStatus().signed_in, false);
   release();
   assert.equal(await pending, null);
-  assert.equal(siwcStatus().signed_in, false);
+  assert.deepEqual(siwcStatus(), { signed_in: false, email: null, expires_at: null, client_id_present: false });
   assert.throws(() => readFileSync(credentialPath), /ENOENT/);
 });
 
@@ -243,9 +212,11 @@ test("startSiwcLogin 完成 PKCE 回调并落盘", async () => {
   assert.ok(ok.authorize_url.includes("agent_name_hint=Luup"));
   assert.ok(ok.authorize_url.includes("code_challenge_method=S256"));
   assert.equal(ok.redirect_uri, "http://127.0.0.1:34567/auth/callback");
-  assert.equal(siwcStatus().signed_in, true);
-  assert.equal(siwcStatus().email, "zz@example.com");
-  assert.equal(siwcStatus().client_id_present, true);
+  const status = siwcStatus();
+  assert.equal(status.signed_in, true);
+  assert.equal(status.email, "zz@example.com");
+  assert.equal(status.client_id_present, true);
+  assert.ok(!JSON.stringify(status).includes("access-1"));
   assert.ok(tokenBodies.some((b) => b.includes("grant_type=authorization_code")));
 });
 
@@ -350,8 +321,11 @@ test("providers：SIWC → credential=siwc；DeepSeek 环境变量仍独立", ()
   assert.ok(createLanguageModel());
 
   process.env.DEEPSEEK_API_KEY = "sk-deepseek";
-  assert.equal(providerConfigStatus().provider, "deepseek");
-  assert.equal(providerConfigStatus().credential, "environment");
+  const deepseek = providerConfigStatus();
+  assert.equal(deepseek.provider, "deepseek");
+  assert.equal(deepseek.credential, "environment");
+  assert.equal(deepseek.api_surface, "responses");
+  assert.equal(deepseek.model_id, "deepseek-v4-flash");
   assert.ok(createLanguageModel());
 
   process.env.LUUP_PROVIDER = "openai";

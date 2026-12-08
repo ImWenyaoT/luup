@@ -108,6 +108,8 @@ test("检索允许单角色失败，后一轮没有新增来源时结束补查",
   }
   const ticket = store.getResearchTicket(id)!;
   assert.equal(ticket.evidence.length, 1);
+  assert.match(ticket.deliveryText ?? "", /FAIL-CLOSED/);
+  assert.doesNotMatch(ticket.deliveryText ?? "", /Found twelve/);
   assert.equal(ticket.decisions.length, 1);
   assert.equal(ticket.assignments.filter((a) => a.status === "failed").length, 2);
 });

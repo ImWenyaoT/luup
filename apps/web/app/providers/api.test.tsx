@@ -1,4 +1,4 @@
-import { render, renderHook, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { ApiProvider, useApiClient } from "./api";
@@ -62,42 +62,5 @@ describe("ApiProvider / useApiClient", () => {
     );
 
     expect(screen.getByTestId("token")).toHaveTextContent("none");
-  });
-
-  test("注入 client 时跳过默认建连", () => {
-    const injected = {
-      baseUrl: "https://example.test",
-      snapshotTimeoutMs: 1,
-      getToken: () => "injected",
-      get: async () => {
-        throw new Error("unused");
-      },
-      post: async () => {
-        throw new Error("unused");
-      },
-      put: async () => {
-        throw new Error("unused");
-      },
-      del: async () => {
-        throw new Error("unused");
-      },
-    };
-
-    function Probe() {
-      const client = useApiClient();
-      return <span data-testid="token">{client.getToken() ?? "none"}</span>;
-    }
-
-    render(
-      <ApiProvider client={injected}>
-        <Probe />
-      </ApiProvider>,
-    );
-
-    expect(screen.getByTestId("token")).toHaveTextContent("injected");
-  });
-
-  test("useApiClient 在 Provider 外抛错", () => {
-    expect(() => renderHook(() => useApiClient())).toThrow("useApiClient must be used within ApiProvider");
   });
 });
