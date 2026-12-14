@@ -14,6 +14,12 @@ import type {
   StartMillInput,
 } from "./types.ts";
 
+export const MAX_MILL_TOPIC_CHARS = 2_000;
+export const MAX_MILL_SEED_QUESTIONS = 200;
+export const MAX_MILL_QUESTION_CHARS = 2_000;
+export const MAX_MILL_TARGET_PAPERS = 100;
+export const MAX_MILL_MAX_TICKETS = 200;
+
 export type ResearchMillOptions = {
   runResearch: ResearchRunner;
   clock?: () => Date;
@@ -28,6 +34,10 @@ function normalizeQuestionKey(question: string): string {
   return question.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /**
  * ResearchMill：连续开 Ticket → 铸 Paper → 产量门。
  * 宿主环，不是模型自循环（ADR-0016）。
@@ -39,6 +49,9 @@ export class ResearchMill {
   readonly #onUpdate?: (snapshot: MillSnapshot) => void;
   readonly #paperStore?: PaperStore;
   #snapshot: MillSnapshot;
+  #snapshotJsonCache: Buffer | null = null;
+  #seenQuestions = new Set<string>();
+  #nextAgendaIndex = 0;
   #abort: AbortController | null = null;
   #loop: Promise<void> | null = null;
 
@@ -55,17 +68,41 @@ export class ResearchMill {
     return structuredClone(this.#snapshot);
   }
 
+  snapshotJson(): Buffer {
+    this.#snapshotJsonCache ??= Buffer.from(JSON.stringify(this.#snapshot));
+    return this.#snapshotJsonCache;
+  }
+
   /** 启动战役；已在跑则抛错。 */
   start(input: StartMillInput): MillSnapshot {
     if (this.#snapshot.status === "running") {
       throw new Error("mill_already_running");
     }
     const topic = input.topic.trim();
-    const seeds = input.seedQuestions.map((q) => q.trim()).filter(Boolean);
     if (!topic) throw new Error("empty_topic");
+    if (topic.length > MAX_MILL_TOPIC_CHARS) {
+      throw new Error(`topic 长度不能超过 ${MAX_MILL_TOPIC_CHARS} 个字符。`);
+    }
+    if (input.seedQuestions.length > MAX_MILL_SEED_QUESTIONS) {
+      throw new Error(`seedQuestions 数量不能超过 ${MAX_MILL_SEED_QUESTIONS} 条。`);
+    }
+    const seeds = input.seedQuestions.map((q) => q.trim()).filter(Boolean);
     if (seeds.length === 0) throw new Error("empty_seeds");
-    if (!Number.isSafeInteger(input.targetPapers) || input.targetPapers < 1) throw new Error("invalid_target_papers");
-    if (!Number.isSafeInteger(input.maxTickets) || input.maxTickets < 1) throw new Error("invalid_max_tickets");
+    for (const q of seeds) {
+      if (q.length > MAX_MILL_QUESTION_CHARS) {
+        throw new Error(`单条研究问题长度不能超过 ${MAX_MILL_QUESTION_CHARS} 个字符。`);
+      }
+    }
+    if (
+      !Number.isSafeInteger(input.targetPapers) ||
+      input.targetPapers < 1 ||
+      input.targetPapers > MAX_MILL_TARGET_PAPERS
+    ) {
+      throw new Error("invalid_target_papers");
+    }
+    if (!Number.isSafeInteger(input.maxTickets) || input.maxTickets < 1 || input.maxTickets > MAX_MILL_MAX_TICKETS) {
+      throw new Error("invalid_max_tickets");
+    }
 
     const at = nowIso(this.#clock);
     const seen = new Set<string>();
@@ -77,6 +114,8 @@ export class ResearchMill {
       items.push(makeAgendaItem(question, "seed", at));
     }
     const agenda: ResearchAgenda = { topic, items };
+    this.#seenQuestions = seen;
+    this.#nextAgendaIndex = 0;
     this.#abort = new AbortController();
     this.#snapshot = {
       id: newId("mill"),
@@ -97,6 +136,7 @@ export class ResearchMill {
       finishedAt: null,
       lastError: null,
     };
+    this.#snapshotJsonCache = null;
     this.#emit();
     this.#loop = this.#runLoop(this.#abort.signal).finally(() => {
       this.#loop = null;
@@ -167,6 +207,8 @@ export class ResearchMill {
             paperId: null,
             at: nowIso(this.#clock),
           });
+          // Always yield to the macrotask queue after a failure so synchronous errors cannot starve HTTP I/O.
+          await yieldMacrotask();
           continue;
         }
 
@@ -209,6 +251,8 @@ export class ResearchMill {
             this.#finish("stopped");
             return;
           }
+        } else {
+          await yieldMacrotask();
         }
       }
       this.#finish("stopped");
@@ -224,21 +268,24 @@ export class ResearchMill {
 
   #enqueueAgenda(question: string, source: AgendaItem["source"]): boolean {
     const key = normalizeQuestionKey(question);
-    if (!key) return false;
-    if (this.#snapshot.agenda.items.some((item) => normalizeQuestionKey(item.question) === key)) {
-      return false;
-    }
+    if (!key || this.#seenQuestions.has(key)) return false;
+    this.#seenQuestions.add(key);
     this.#snapshot.agenda.items.push(makeAgendaItem(question.trim(), source, nowIso(this.#clock)));
     this.#touch();
     return true;
   }
 
   #takeNextAgendaItem(): AgendaItem | null {
-    const item = this.#snapshot.agenda.items.find((i) => i.consumedAt === null);
-    if (!item) return null;
-    item.consumedAt = nowIso(this.#clock);
-    this.#touch();
-    return item;
+    const items = this.#snapshot.agenda.items;
+    while (this.#nextAgendaIndex < items.length) {
+      const item = items[this.#nextAgendaIndex++]!;
+      if (item.consumedAt === null) {
+        item.consumedAt = nowIso(this.#clock);
+        this.#touch();
+        return item;
+      }
+    }
+    return null;
   }
 
   #recordTicket(record: MillTicketRecord): void {
@@ -259,6 +306,7 @@ export class ResearchMill {
 
   #touch(): void {
     this.#snapshot.updatedAt = nowIso(this.#clock);
+    this.#snapshotJsonCache = null;
     this.#emit();
   }
 

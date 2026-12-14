@@ -1,5 +1,5 @@
 import { defineHook } from "eve/hooks";
-import { openResearchStore, type RetrievalAgent } from "../../src/autoresearch/store/sqlite.ts";
+import { withSharedResearchStoreSync, type RetrievalAgent } from "../../src/autoresearch/store/sqlite.ts";
 
 export function researchSessionHook(agent: RetrievalAgent | "critic") {
   return defineHook({
@@ -11,8 +11,7 @@ export function researchSessionHook(agent: RetrievalAgent | "critic") {
         if (!parent || parent.rootSessionId !== parent.sessionId || input?.kind !== "text")
           throw new Error("研究子会话缺少分派。");
         const { assignmentId } = JSON.parse(input.text) as { assignmentId?: string };
-        const store = openResearchStore();
-        try {
+        withSharedResearchStoreSync((store) => {
           const ticket = store.getResearchByCall(parent.rootSessionId, parent.callId);
           if (!ticket) throw new Error("研究子会话的父调用无效。");
           const bound = store.updateResearchTicket(ticket.id, (current) => {
@@ -31,9 +30,7 @@ export function researchSessionHook(agent: RetrievalAgent | "critic") {
             assignment.sessionId = session.id;
           });
           if (bound.finishedAt) throw new Error("研究任务已结束。");
-        } finally {
-          store.close();
-        }
+        });
       },
     },
   });

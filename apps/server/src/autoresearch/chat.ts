@@ -10,12 +10,22 @@ import type { AutoresearchStore } from "./store/sqlite.ts";
 
 export type AutoresearchChatDeps = { store: AutoresearchStore; runtime: RuntimeMode };
 
-const legacyMessages = z.array(
-  z.object({
-    role: z.string(),
-    parts: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
-  }),
-);
+const MAX_LEGACY_MESSAGES = 100;
+const MAX_LEGACY_PARTS = 32;
+const MAX_LEGACY_TEXT_CHARS = 32_000;
+const MAX_QUESTION_CHARS = 32_000;
+
+const legacyMessages = z
+  .array(
+    z.object({
+      role: z.string().max(32),
+      parts: z
+        .array(z.object({ type: z.string().max(64), text: z.string().max(MAX_LEGACY_TEXT_CHARS).optional() }))
+        .max(MAX_LEGACY_PARTS)
+        .optional(),
+    }),
+  )
+  .max(MAX_LEGACY_MESSAGES);
 
 function conversationDelivery(ticket: ResearchTicket, runtime: "live" | "deterministic"): string {
   if (runtime === "deterministic") return "本地预览已通过 Eve 运行检索和独立审查，本次没有获取外部证据。";
@@ -85,6 +95,9 @@ export async function handleAutoresearchChat(
     .trim();
   if (!question) {
     return Response.json({ error: "empty_question" }, { status: 422 });
+  }
+  if (question.length > MAX_QUESTION_CHARS) {
+    return Response.json({ error: "question_too_long" }, { status: 422 });
   }
 
   return researchResponse(request, deps, question);

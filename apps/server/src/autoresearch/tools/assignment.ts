@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ToolContext } from "eve/tools";
-import { openResearchStore, type AutoresearchStore, type RetrievalAgent } from "../store/sqlite.ts";
+import { withSharedResearchStore, type AutoresearchStore, type RetrievalAgent } from "../store/sqlite.ts";
 import type { EvidenceHit } from "../types.ts";
 
 export function retrievalEnabled(session: Pick<ToolContext["session"], "auth">): boolean {
@@ -25,8 +25,7 @@ export async function withAssignment<T>(
   if (!parent || parent.rootSessionId !== parent.sessionId || !retrievalEnabled(ctx.session)) {
     throw new Error("Retrieval requires an active delegated research session");
   }
-  const store = openResearchStore();
-  try {
+  return withSharedResearchStore(async (store) => {
     const { ticketId, assignmentId } = store.getActiveResearchAssignment(
       parent.sessionId,
       parent.callId,
@@ -52,7 +51,5 @@ export async function withAssignment<T>(
         return record;
       },
     });
-  } finally {
-    store.close();
-  }
+  });
 }

@@ -6,7 +6,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const SIWC_AUTH_ORIGIN = "https://auth.openai.com";
@@ -72,6 +72,15 @@ let loginInFlight: LoginHandle | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
 /** 登出 / reset 时递增；进行中的 refresh 落盘前对照，避免把已注销会话写回。 */
 let sessionEpoch = 0;
+let cachedSessionPath: string | null = null;
+let cachedSessionSig: string | null = null;
+let cachedSessionValue: SiwcSession | null = null;
+
+function invalidateSessionCache(): void {
+  cachedSessionPath = null;
+  cachedSessionSig = null;
+  cachedSessionValue = null;
+}
 
 class SiwcLoginCancelledError extends Error {
   constructor() {
@@ -82,6 +91,7 @@ class SiwcLoginCancelledError extends Error {
 
 export function configureSiwc(next: SiwcDeps): void {
   deps = { ...deps, ...next };
+  invalidateSessionCache();
 }
 
 /** 测试 / 进程重启后清模块态（不清磁盘）。 */
@@ -93,6 +103,7 @@ export function resetSiwcRuntimeState(): void {
   refreshInFlight = null;
   sessionEpoch += 1;
   deps = {};
+  invalidateSessionCache();
 }
 
 function credentialPath(): string {
@@ -113,7 +124,7 @@ function fetchImpl(): typeof globalThis.fetch {
 
 function ensureOwnerOnlyFile(path: string, body: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, body, { mode: 0o600 });
   try {
     chmodSync(tmp, 0o600);
@@ -129,15 +140,43 @@ function ensureOwnerOnlyFile(path: string, body: string): void {
 }
 
 function readSession(): SiwcSession | null {
+  const path = credentialPath();
+  let sig: string;
   try {
-    const raw = JSON.parse(readFileSync(credentialPath(), "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const st = statSync(path);
+    sig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    cachedSessionPath = path;
+    cachedSessionSig = "ENOENT";
+    cachedSessionValue = null;
+    return null;
+  }
+  if (cachedSessionPath === path && cachedSessionSig === sig) {
+    return cachedSessionValue;
+  }
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      cachedSessionPath = path;
+      cachedSessionSig = sig;
+      cachedSessionValue = null;
+      return null;
+    }
     const data = raw as Record<string, unknown>;
-    if (data.version !== 1) return null;
-    if (typeof data.clientId !== "string" || typeof data.accessToken !== "string") return null;
-    if (typeof data.expiresAt !== "number" || !Number.isFinite(data.expiresAt)) return null;
-    if (typeof data.hostId !== "string") return null;
-    return {
+    if (
+      data.version !== 1 ||
+      typeof data.clientId !== "string" ||
+      typeof data.accessToken !== "string" ||
+      typeof data.expiresAt !== "number" ||
+      !Number.isFinite(data.expiresAt) ||
+      typeof data.hostId !== "string"
+    ) {
+      cachedSessionPath = path;
+      cachedSessionSig = sig;
+      cachedSessionValue = null;
+      return null;
+    }
+    const session: SiwcSession = {
       version: 1,
       clientId: data.clientId,
       hostId: data.hostId,
@@ -151,13 +190,21 @@ function readSession(): SiwcSession | null {
       scopes: Array.isArray(data.scopes) ? data.scopes.filter((s): s is string => typeof s === "string") : [],
       savedAt: typeof data.savedAt === "string" ? data.savedAt : new Date(0).toISOString(),
     };
+    cachedSessionPath = path;
+    cachedSessionSig = sig;
+    cachedSessionValue = session;
+    return session;
   } catch {
+    cachedSessionPath = path;
+    cachedSessionSig = sig;
+    cachedSessionValue = null;
     return null;
   }
 }
 
 function writeSession(session: SiwcSession): void {
   ensureOwnerOnlyFile(credentialPath(), `${JSON.stringify(session, null, 2)}\n`);
+  invalidateSessionCache();
 }
 
 function ensureHostId(): string {
@@ -414,6 +461,7 @@ export function siwcStatus(): SiwcStatus {
 export function logoutSiwc(): void {
   sessionEpoch += 1;
   refreshInFlight = null;
+  invalidateSessionCache();
   if (loginInFlight) {
     loginInFlight.cancel();
     loginInFlight = null;
@@ -573,6 +621,7 @@ export async function startSiwcLogin(opts?: {
       cancelGate,
       new Promise<{ timeout: true }>((resolve) => {
         timer = setTimeout(() => resolve({ timeout: true }), OAUTH_CALLBACK_TIMEOUT_MS);
+        timer.unref?.();
       }),
     ]);
     clearTimeout(timer);

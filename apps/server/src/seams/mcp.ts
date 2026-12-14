@@ -2,7 +2,17 @@
  * MCP (Model Context Protocol) 接缝：配置持久化（0600 脱敏）、连接探测与 AI SDK 运行时工具加载。
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { createMCPClient } from "@ai-sdk/mcp";
 import { StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
@@ -60,32 +70,80 @@ export type McpToolSession = {
 
 const DEFAULT_CONFIG_PATH = join("outputs", "runtime", "mcp-servers.json");
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_MCP_SERVERS = 64;
+const MAX_MCP_URL_CHARS = 2_048;
+const MAX_MCP_COMMAND_CHARS = 512;
+const MAX_MCP_ARGS = 64;
+const MAX_MCP_ARG_CHARS = 1_024;
+const MAX_MCP_MAP_KEYS = 32;
+const MAX_MCP_KEY_CHARS = 128;
+const MAX_MCP_VALUE_CHARS = 4_096;
 
 const mcpIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/, "id 只能包含字母、数字、_、-");
 const transportSchema = z.enum(["http", "sse", "stdio"]);
-const stringMapSchema = z.record(
-  z.string().trim().min(1, "key 不能为空"),
-  z.string().refine((val) => !/[\r\n\0]/.test(val), "不允许换行符或空字符"),
-);
+const stringMapSchema = z
+  .record(
+    z
+      .string()
+      .trim()
+      .min(1, "key 不能为空")
+      .max(MAX_MCP_KEY_CHARS, `key 最多 ${MAX_MCP_KEY_CHARS} 个字符`)
+      .refine((k) => k !== "__proto__" && k !== "constructor" && k !== "prototype", "不允许保留关键字作为 key"),
+    z
+      .string()
+      .max(MAX_MCP_VALUE_CHARS, `value 最多 ${MAX_MCP_VALUE_CHARS} 个字符`)
+      .refine((val) => !/[\r\n\0]/.test(val), "不允许换行符或空字符"),
+  )
+  .refine((map) => Object.keys(map).length <= MAX_MCP_MAP_KEYS, `键值数量最多 ${MAX_MCP_MAP_KEYS} 项`);
 
-function isHttpUrl(raw: string): boolean {
+function isCloudMetadataHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    host === "169.254.169.254" ||
+    host === "169.254.170.2" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "fd00:ec2::254" ||
+    host === "::ffff:169.254.169.254" ||
+    host === "::ffff:a9fe:a9fe"
+  );
+}
+
+function isSafeMcpHttpUrl(raw: string): boolean {
+  if (raw.length > MAX_MCP_URL_CHARS) return false;
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (!parsed.hostname || isCloudMetadataHost(parsed.hostname)) return false;
+    return true;
   } catch {
     return false;
   }
 }
+
+const argsArraySchema = z
+  .array(
+    z
+      .string()
+      .max(MAX_MCP_ARG_CHARS, `单个参数最多 ${MAX_MCP_ARG_CHARS} 个字符`)
+      .refine((v) => !v.includes("\0"), "参数不允许包含空字符"),
+  )
+  .max(MAX_MCP_ARGS, `参数数量最多 ${MAX_MCP_ARGS} 项`);
 
 const rawCreateSchema = z.object({
   id: mcpIdSchema.optional(),
   name: z.string().trim().min(1, "名称不能为空").max(80, "名称最多 80 个字符"),
   transport: transportSchema,
   enabled: z.boolean().optional().default(true),
-  url: z.string().trim().optional(),
+  url: z.string().trim().max(MAX_MCP_URL_CHARS, `URL 最多 ${MAX_MCP_URL_CHARS} 个字符`).optional(),
   headers: stringMapSchema.optional(),
-  command: z.string().trim().optional(),
-  args: z.array(z.string()).optional(),
+  command: z
+    .string()
+    .trim()
+    .max(MAX_MCP_COMMAND_CHARS, `command 最多 ${MAX_MCP_COMMAND_CHARS} 个字符`)
+    .refine((v) => !/[\r\n\0]/.test(v), "command 不允许包含换行或空字符")
+    .optional(),
+  args: argsArraySchema.optional(),
   env: stringMapSchema.optional(),
 });
 
@@ -93,10 +151,15 @@ const rawUpdateSchema = z.object({
   name: z.string().trim().min(1, "名称不能为空").max(80, "名称最多 80 个字符").optional(),
   transport: transportSchema.optional(),
   enabled: z.boolean().optional(),
-  url: z.string().trim().optional(),
+  url: z.string().trim().max(MAX_MCP_URL_CHARS, `URL 最多 ${MAX_MCP_URL_CHARS} 个字符`).optional(),
   headers: stringMapSchema.optional(),
-  command: z.string().trim().optional(),
-  args: z.array(z.string()).optional(),
+  command: z
+    .string()
+    .trim()
+    .max(MAX_MCP_COMMAND_CHARS, `command 最多 ${MAX_MCP_COMMAND_CHARS} 个字符`)
+    .refine((v) => !/[\r\n\0]/.test(v), "command 不允许包含换行或空字符")
+    .optional(),
+  args: argsArraySchema.optional(),
   env: stringMapSchema.optional(),
 });
 
@@ -105,6 +168,15 @@ export type McpServerUpdateInput = z.input<typeof rawUpdateSchema>;
 
 let servers: McpServerConfig[] = [];
 let configuredPath: string | null | undefined = undefined;
+let loadedFilePath: string | null = null;
+let loadedFileSig: string | null = null;
+let cachedPublicView: McpServerPublicView[] | null = null;
+let cachedPublicJson: Buffer | null = null;
+
+function invalidatePublicCache(): void {
+  cachedPublicView = null;
+  cachedPublicJson = null;
+}
 
 function resolveConfigPath(): string | null {
   if (configuredPath === null) return null;
@@ -116,8 +188,8 @@ function resolveConfigPath(): string | null {
 function validateCompleteServer(candidate: McpServerConfig): McpServerConfig {
   if (candidate.transport === "http" || candidate.transport === "sse") {
     const url = candidate.url?.trim() ?? "";
-    if (!url || !isHttpUrl(url)) {
-      throw new Error("http/sse MCP Server 必须提供合法的 http(s) URL");
+    if (!url || !isSafeMcpHttpUrl(url)) {
+      throw new Error("http/sse MCP Server 必须提供合法且非元数据地址的 http(s) URL");
     }
     return {
       id: candidate.id,
@@ -174,19 +246,37 @@ function sanitizeLoadedList(raw: unknown): McpServerConfig[] {
 function ensureLoaded(): void {
   const target = resolveConfigPath();
   if (!target) return;
+  let sig: string;
+  try {
+    const st = statSync(target);
+    sig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    if (loadedFilePath !== target || loadedFileSig !== "ENOENT") {
+      servers = [];
+      loadedFilePath = target;
+      loadedFileSig = "ENOENT";
+      invalidatePublicCache();
+    }
+    return;
+  }
+  if (loadedFilePath === target && loadedFileSig === sig) return;
   try {
     const parsed = JSON.parse(readFileSync(target, "utf8")) as unknown;
     servers = sanitizeLoadedList(parsed);
   } catch {
     servers = [];
   }
+  loadedFilePath = target;
+  loadedFileSig = sig;
+  invalidatePublicCache();
 }
 
 function persistServers(): void {
+  invalidatePublicCache();
   const target = resolveConfigPath();
   if (!target) return;
   mkdirSync(dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.tmp`;
+  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(servers, null, 2), { encoding: "utf8", mode: 0o600 });
   try {
     chmodSync(tmp, 0o600);
@@ -198,6 +288,14 @@ function persistServers(): void {
     chmodSync(target, 0o600);
   } catch {
     /* ignore */
+  }
+  try {
+    const st = statSync(target);
+    loadedFilePath = target;
+    loadedFileSig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    loadedFilePath = null;
+    loadedFileSig = null;
   }
 }
 
@@ -230,10 +328,16 @@ function slugIdFromName(name: string): string {
 export function configureMcpStore(options: { path?: string | null } = {}): void {
   configuredPath = options.path;
   servers = [];
+  loadedFilePath = null;
+  loadedFileSig = null;
+  invalidatePublicCache();
 }
 
 export function clearMcpServers(): void {
   servers = [];
+  loadedFilePath = null;
+  loadedFileSig = null;
+  invalidatePublicCache();
   const target = resolveConfigPath();
   if (target && existsSync(target)) {
     try {
@@ -251,7 +355,17 @@ export function listMcpServers(): McpServerConfig[] {
 
 export function listMcpServersPublic(): McpServerPublicView[] {
   ensureLoaded();
-  return servers.map(toPublicView);
+  cachedPublicView ??= servers.map(toPublicView);
+  return cachedPublicView.slice();
+}
+
+export function listMcpServersPublicJson(): Buffer {
+  ensureLoaded();
+  if (!cachedPublicJson) {
+    cachedPublicView ??= servers.map(toPublicView);
+    cachedPublicJson = Buffer.from(JSON.stringify({ servers: cachedPublicView }));
+  }
+  return cachedPublicJson;
 }
 
 export function getMcpServer(id: string): McpServerConfig | null {
@@ -262,6 +376,9 @@ export function getMcpServer(id: string): McpServerConfig | null {
 
 export function createMcpServer(rawInput: McpServerInput): McpServerPublicView {
   ensureLoaded();
+  if (servers.length >= MAX_MCP_SERVERS) {
+    throw new Error(`最多允许配置 ${MAX_MCP_SERVERS} 个 MCP Server`);
+  }
   const parsed = rawCreateSchema.safeParse(rawInput);
   if (!parsed.success) {
     throw new Error(parsed.error.issues[0]?.message ?? "invalid_mcp_server");

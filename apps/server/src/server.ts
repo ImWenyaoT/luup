@@ -1,16 +1,18 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { isIPv6 } from "node:net";
 import { unlinkSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { isIPv6 } from "node:net";
 import { join } from "node:path";
-import { serve, type ServerType } from "@hono/node-server";
+import { getRequestListener, type ServerType } from "@hono/node-server";
 import { Elysia } from "elysia";
 
 import { extractUploadedDocument } from "./api/documents.ts";
 import { handleChat } from "./api/chat.ts";
 import { problemResponse } from "./api/problem-details.ts";
-import { serveStaticWeb } from "./api/static-web.ts";
+import { resolveStaticWebAsset, serveStaticWeb } from "./api/static-web.ts";
 import { handleAutoresearchChat, type AutoresearchChatDeps } from "./autoresearch/chat.ts";
+import { MAX_MILL_MAX_TICKETS, MAX_MILL_TARGET_PAPERS } from "./autoresearch/mill/mill.ts";
 import { createFsPaperStore } from "./autoresearch/mill/paper-store.ts";
 import { MillRegistry, type MillRegistryDeps } from "./autoresearch/mill/registry.ts";
 import type { StartMillInput } from "./autoresearch/mill/types.ts";
@@ -18,7 +20,7 @@ import { AutoresearchStore } from "./autoresearch/store/sqlite.ts";
 import {
   createMcpServer,
   deleteMcpServer,
-  listMcpServersPublic,
+  listMcpServersPublicJson,
   logoutSiwc,
   probeMcpServer,
   providerConfigStatus,
@@ -31,6 +33,63 @@ import {
   type ProviderId,
 } from "./seams/index.ts";
 
+const MAX_CONFIG_BODY_BYTES = 256 * 1024;
+const MAX_CHAT_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_API_KEY_CHARS = 512;
+const MAX_MODEL_ID_CHARS = 256;
+const MAX_BASE_URL_CHARS = 2_048;
+
+const HEALTH_OK_BUF = Buffer.from('{"status":"ok"}');
+const READY_OK_BUF = Buffer.from(
+  '{"status":"ready","checks":{"database":"ok","model":"configured","auth":"configured"}}',
+);
+const UNAUTHORIZED_DETAIL_BUF = Buffer.from('{"detail":"需要 API token。"}');
+const PAPER_NOT_FOUND_BUF = Buffer.from('{"detail":"论文不存在。"}');
+const BODY_TOO_LARGE_DETAIL_BUF = Buffer.from('{"detail":"请求体过大。"}');
+
+const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "strict-origin-when-cross-origin",
+};
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function safePathname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).pathname;
+  } catch {
+    const qIdx = rawUrl.indexOf("?");
+    return qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+  }
+}
+
+function isMetadataHostname(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    host === "169.254.169.254" ||
+    host === "169.254.170.2" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "fd00:ec2::254" ||
+    host === "::ffff:169.254.169.254" ||
+    host === "::ffff:a9fe:a9fe"
+  );
+}
+
+function jsonBodyLimitForPath(pathname: string): number | null {
+  if (pathname === "/api/autoresearch/documents") return null; // Handled by multipart stream guard
+  if (pathname === "/api/chat" || pathname === "/api/autoresearch/chat") return MAX_CHAT_BODY_BYTES;
+  if (pathname.startsWith("/api/")) return MAX_CONFIG_BODY_BYTES;
+  return MAX_CONFIG_BODY_BYTES;
+}
+
 function json(status: number, body: unknown, extraHeaders: Record<string, string> = {}): Response {
   return Response.json(body, {
     status,
@@ -38,10 +97,31 @@ function json(status: number, body: unknown, extraHeaders: Record<string, string
   });
 }
 
-function millBudget(value: unknown, fallback: number): number {
+function jsonBufResponse(status: number, buf: Buffer, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(new Uint8Array(buf), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
+  });
+}
+
+function writeJsonBuf(res: ServerResponse, status: number, buf: Buffer, extraHeaders?: Record<string, string>): void {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(buf.byteLength),
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    ...extraHeaders,
+  });
+  res.end(buf);
+}
+
+function millBudget(value: unknown, fallback: number, max: number): number {
   if (value === undefined) return fallback;
   const count = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
-  if (!Number.isSafeInteger(count) || count < 1) throw new Error("研究预算和目标数量必须为正整数。");
+  if (!Number.isSafeInteger(count) || count < 1 || count > max) {
+    throw new Error(`研究预算和目标数量必须为 1 到 ${max} 之间的正整数。`);
+  }
   return count;
 }
 
@@ -85,12 +165,6 @@ export function timingSafeTokenCompare(provided: string, expected: string): bool
   return timingSafeEqual(hashProvided, hashExpected);
 }
 
-const SECURITY_HEADERS: Readonly<Record<string, string>> = {
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-  "referrer-policy": "strict-origin-when-cross-origin",
-};
-
 function applySecurityHeaders(response: Response): Response {
   for (const [header, value] of Object.entries(SECURITY_HEADERS)) {
     if (!response.headers.has(header)) {
@@ -98,6 +172,57 @@ function applySecurityHeaders(response: Response): Response {
     }
   }
   return response;
+}
+
+async function enforceRequestBodyLimit(req: Request, maxBytes: number): Promise<Request | Response> {
+  const clHeader = req.headers.get("content-length");
+  if (clHeader !== null) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return bodyTooLargeResponse(req);
+    }
+  }
+  if (!req.body) return req;
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return bodyTooLargeResponse(req);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = Buffer.concat(chunks, total);
+  const headers = new Headers(req.headers);
+  headers.delete("transfer-encoding");
+  headers.set("content-length", String(merged.byteLength));
+  return new Request(req.url, {
+    method: req.method,
+    headers,
+    body: merged,
+    signal: req.signal,
+  });
+}
+
+function bodyTooLargeResponse(req: Request): Response {
+  const acceptHeader = req.headers.get("accept") ?? "";
+  if (acceptHeader.includes("application/problem+json")) {
+    return problemResponse(413, {
+      code: "payload_too_large",
+      title: "Content Too Large",
+      detail: "请求体过大。",
+      instance: safePathname(req.url),
+    });
+  }
+  return jsonBufResponse(413, BODY_TOO_LARGE_DETAIL_BUF);
 }
 
 export type ServerOptions = {
@@ -150,6 +275,7 @@ function createElysiaApp(options: ServerOptions) {
     });
 
   const apiToken = process.env.LUUP_API_TOKEN?.trim() || null;
+  const expectedAuthHash = apiToken !== null ? createHash("sha256").update(`Bearer ${apiToken}`).digest() : null;
 
   const errorProblem = (
     req: Request,
@@ -181,28 +307,38 @@ function createElysiaApp(options: ServerOptions) {
     });
 
   // 本机 loopback 默认免 token（方便桌面端无配置开箱）；非 loopback 或显式设了 token 时强制鉴权。
-  const authorized = (req: Request): boolean => {
-    if (apiToken !== null) {
-      const authHeader = req.headers.get("authorization");
+  const authorizedHeader = (authHeader: string | null | undefined): boolean => {
+    if (expectedAuthHash !== null) {
       if (!authHeader) return false;
-      return timingSafeTokenCompare(authHeader, `Bearer ${apiToken}`);
+      const providedHash = createHash("sha256").update(authHeader).digest();
+      return timingSafeEqual(providedHash, expectedAuthHash);
     }
     return loopback;
   };
 
-  const readyResponse = () => {
+  const authorized = (req: Request): boolean => authorizedHeader(req.headers.get("authorization"));
+
+  const buildReadyState = () => {
     const databaseReady = store.isReady();
     const modelConfigured = mode === "deterministic" || providerConfigStatus().credential !== "absent";
     const authConfigured = apiToken !== null || loopback;
     const ready = databaseReady && modelConfigured && authConfigured;
-    return json(ready ? 200 : 503, {
-      status: ready ? "ready" : "not_ready",
-      checks: {
-        database: databaseReady ? "ok" : "unavailable",
-        model: modelConfigured ? "configured" : "missing_credential",
-        auth: authConfigured ? "configured" : "missing_api_token",
+    return {
+      status: ready ? 200 : 503,
+      body: {
+        status: ready ? "ready" : "not_ready",
+        checks: {
+          database: databaseReady ? "ok" : "unavailable",
+          model: modelConfigured ? "configured" : "missing_credential",
+          auth: authConfigured ? "configured" : "missing_api_token",
+        },
       },
-    });
+    };
+  };
+
+  const readyResponse = () => {
+    const state = buildReadyState();
+    return json(state.status, state.body);
   };
 
   const app = new Elysia({ aot: false })
@@ -212,7 +348,7 @@ function createElysiaApp(options: ServerOptions) {
           code: "invalid_json",
           title: "Bad Request",
           detail: "请求体必须是合法 JSON。",
-          instance: new URL(request.url).pathname,
+          instance: safePathname(request.url),
         });
       }
       if (code === "NOT_FOUND") {
@@ -220,7 +356,7 @@ function createElysiaApp(options: ServerOptions) {
           code: "not_found",
           title: "Not Found",
           detail: "Not Found",
-          instance: new URL(request.url).pathname,
+          instance: safePathname(request.url),
         });
       }
       reportError("request failed", error);
@@ -228,7 +364,7 @@ function createElysiaApp(options: ServerOptions) {
         code: "internal_error",
         title: "Internal Server Error",
         detail: "服务器内部错误。",
-        instance: request.url,
+        instance: safePathname(request.url),
       });
     })
     .get("/api/config", ({ request }) =>
@@ -279,6 +415,14 @@ function createElysiaApp(options: ServerOptions) {
           });
         }
         const apiKey = parsedBody.api_key.trim();
+        if (apiKey.length > MAX_API_KEY_CHARS) {
+          return errorProblem(request, 422, {
+            code: "invalid_api_key",
+            title: "Unprocessable Entity",
+            detail: `api_key 最多 ${MAX_API_KEY_CHARS} 个字符。`,
+            instance: "/api/config",
+          });
+        }
         if (/^[A-Z][A-Z0-9_]*=[^=]/.test(apiKey)) {
           return errorProblem(request, 422, {
             code: "invalid_api_key_format",
@@ -298,18 +442,27 @@ function createElysiaApp(options: ServerOptions) {
         providerNext.apiKey = apiKey;
       }
       if (parsedBody.model_id !== undefined) {
-        if (typeof parsedBody.model_id !== "string" || parsedBody.model_id.trim() === "") {
+        if (
+          typeof parsedBody.model_id !== "string" ||
+          parsedBody.model_id.trim() === "" ||
+          parsedBody.model_id.trim().length > MAX_MODEL_ID_CHARS ||
+          hasControlChars(parsedBody.model_id)
+        ) {
           return errorProblem(request, 422, {
             code: "invalid_model_id",
             title: "Unprocessable Entity",
-            detail: "model_id 必须是非空字符串。",
+            detail: `model_id 必须是非空字符串（最多 ${MAX_MODEL_ID_CHARS} 个字符且不含控制字符）。`,
             instance: "/api/config",
           });
         }
         providerNext.modelId = parsedBody.model_id.trim();
       }
       if (parsedBody.base_url !== undefined) {
-        if (typeof parsedBody.base_url !== "string" || !/^https?:\/\//.test(parsedBody.base_url.trim())) {
+        if (
+          typeof parsedBody.base_url !== "string" ||
+          parsedBody.base_url.trim().length > MAX_BASE_URL_CHARS ||
+          !/^https?:\/\//.test(parsedBody.base_url.trim())
+        ) {
           return errorProblem(request, 422, {
             code: "invalid_base_url",
             title: "Unprocessable Entity",
@@ -317,13 +470,22 @@ function createElysiaApp(options: ServerOptions) {
             instance: "/api/config",
           });
         }
+        let parsedUrl: URL;
         try {
-          new URL(parsedBody.base_url.trim());
+          parsedUrl = new URL(parsedBody.base_url.trim());
         } catch {
           return errorProblem(request, 422, {
             code: "invalid_base_url",
             title: "Unprocessable Entity",
             detail: "base_url 必须是合法 URL。",
+            instance: "/api/config",
+          });
+        }
+        if (isMetadataHostname(parsedUrl.hostname)) {
+          return errorProblem(request, 422, {
+            code: "invalid_base_url",
+            title: "Unprocessable Entity",
+            detail: "base_url 不允许指向云元数据地址。",
             instance: "/api/config",
           });
         }
@@ -397,7 +559,9 @@ function createElysiaApp(options: ServerOptions) {
         });
         void login.catch((err) => {
           rejectEarly(err);
-          reportError("siwc login failed", err);
+          if (!(err instanceof Error && err.name === "SiwcLoginCancelledError")) {
+            reportError("siwc login failed", err);
+          }
         });
         const info = await Promise.race([
           early,
@@ -440,11 +604,19 @@ function createElysiaApp(options: ServerOptions) {
     })
     .get("/api/autoresearch/mill", ({ request }) => {
       if (!authorized(request)) return unauthorized("/api/autoresearch/mill", request);
-      return json(200, millRegistry.status());
+      return jsonBufResponse(200, millRegistry.statusJson());
     })
     .post("/api/autoresearch/mill/start", ({ request, body }) => {
       if (!authorized(request)) return unauthorized("/api/autoresearch/mill/start", request);
-      const raw = (body ?? {}) as Partial<StartMillInput>;
+      if (typeof body !== "object" || body === null || Array.isArray(body)) {
+        return errorProblem(request, 400, {
+          code: "invalid_body",
+          title: "Bad Request",
+          detail: "请求体必须是 JSON 对象。",
+          instance: "/api/autoresearch/mill/start",
+        });
+      }
+      const raw = body as Partial<StartMillInput>;
       const topic = typeof raw.topic === "string" ? raw.topic : "";
       const seedQuestions = Array.isArray(raw.seedQuestions)
         ? raw.seedQuestions.filter((q): q is string => typeof q === "string")
@@ -453,8 +625,8 @@ function createElysiaApp(options: ServerOptions) {
         const snapshot = millRegistry.start({
           topic,
           seedQuestions,
-          targetPapers: millBudget(raw.targetPapers, 1),
-          maxTickets: millBudget(raw.maxTickets, 8),
+          targetPapers: millBudget(raw.targetPapers, 1, MAX_MILL_TARGET_PAPERS),
+          maxTickets: millBudget(raw.maxTickets, 8, MAX_MILL_MAX_TICKETS),
         });
         return json(202, snapshot);
       } catch (error) {
@@ -489,12 +661,12 @@ function createElysiaApp(options: ServerOptions) {
     })
     .get("/api/autoresearch/papers", ({ request }) => {
       if (!authorized(request)) return unauthorized("/api/autoresearch/papers", request);
-      return json(200, { papers: store.listPapers() });
+      return jsonBufResponse(200, store.getPapersListJson());
     })
     .get("/api/autoresearch/papers/:id", ({ params, request }) => {
       if (!authorized(request)) return unauthorized(`/api/autoresearch/papers/${params.id}`, request);
-      const paper = store.getPaper(params.id);
-      if (!paper) {
+      const paperBuf = store.getPaperJson(params.id);
+      if (!paperBuf) {
         return errorProblem(request, 404, {
           code: "paper_not_found",
           title: "Not Found",
@@ -502,7 +674,7 @@ function createElysiaApp(options: ServerOptions) {
           instance: `/api/autoresearch/papers/${params.id}`,
         });
       }
-      return json(200, paper);
+      return jsonBufResponse(200, paperBuf);
     })
     .delete("/api/autoresearch/papers/:id", ({ params, request }) => {
       if (!authorized(request)) return unauthorized(`/api/autoresearch/papers/${params.id}`, request);
@@ -526,11 +698,11 @@ function createElysiaApp(options: ServerOptions) {
     })
     .get("/api/autoresearch/tickets", ({ request }) => {
       if (!authorized(request)) return unauthorized("/api/autoresearch/tickets", request);
-      return json(200, { tickets: store.listTickets() });
+      return jsonBufResponse(200, store.getTicketsListJson());
     })
     .get("/api/mcp/servers", ({ request }) => {
       if (!authorized(request)) return unauthorized("/api/mcp/servers", request);
-      return json(200, { servers: listMcpServersPublic() });
+      return jsonBufResponse(200, listMcpServersPublicJson());
     })
     .post("/api/mcp/servers", ({ body, request }) => {
       if (!authorized(request)) return unauthorized("/api/mcp/servers", request);
@@ -612,13 +784,12 @@ function createElysiaApp(options: ServerOptions) {
       }
       return json(200, result);
     })
-    .get("/api/health", () => json(200, { status: "ok" }))
-    .get("/health", () => json(200, { status: "ok" }))
+    .get("/api/health", () => jsonBufResponse(200, HEALTH_OK_BUF))
+    .get("/health", () => jsonBufResponse(200, HEALTH_OK_BUF))
     .get("/api/readyz", readyResponse)
     .get("/readyz", readyResponse)
     .get("*", ({ request }) => {
-      const url = new URL(request.url);
-      const path = url.pathname;
+      const path = safePathname(request.url);
       if (staticDir) {
         const staticRes = serveStaticWeb(staticDir, path, request.method);
         if (staticRes) return staticRes;
@@ -631,25 +802,213 @@ function createElysiaApp(options: ServerOptions) {
       });
     })
     .head("*", ({ request }) => {
-      const url = new URL(request.url);
+      const path = safePathname(request.url);
       if (staticDir) {
-        const staticRes = serveStaticWeb(staticDir, url.pathname, "HEAD");
+        const staticRes = serveStaticWeb(staticDir, path, "HEAD");
         if (staticRes) return staticRes;
       }
       return new Response(null, { status: 404 });
     });
-  return { app, millRegistry };
+
+  /**
+   * 极速原生 Node HTTP 直通层：跳过 Web Request/Response 转换与 Elysia 动态派发，
+   * 直接向 ServerResponse 写出预序列化 Buffer；非直通路径无缝落回 Elysia fetchHandler。
+   */
+  const tryFastNodeRoute = (req: IncomingMessage, res: ServerResponse): boolean => {
+    const method = req.method || "GET";
+    const rawUrl = req.url || "/";
+    const qIdx = rawUrl.indexOf("?");
+    const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+
+    // Fast-fail oversized JSON bodies via Content-Length before allocating Web Request.
+    if (method === "POST" || method === "PUT" || method === "PATCH") {
+      const maxBytes = jsonBodyLimitForPath(pathname);
+      if (maxBytes !== null) {
+        const cl = req.headers["content-length"];
+        if (cl !== undefined) {
+          const parsedCl = Number(cl);
+          if (Number.isFinite(parsedCl) && parsedCl > maxBytes) {
+            const accept = req.headers.accept ?? "";
+            if (accept.includes("application/problem+json")) {
+              const problemBuf = Buffer.from(
+                JSON.stringify({
+                  type: "https://is-agentic.com/errors/payload_too_large",
+                  title: "Content Too Large",
+                  status: 413,
+                  detail: "请求体过大。",
+                  code: "payload_too_large",
+                  instance: pathname,
+                }),
+              );
+              res.writeHead(413, {
+                "content-type": "application/problem+json; charset=utf-8",
+                "content-length": String(problemBuf.byteLength),
+                ...SECURITY_HEADERS,
+              });
+              res.end(problemBuf);
+            } else {
+              writeJsonBuf(res, 413, BODY_TOO_LARGE_DETAIL_BUF);
+            }
+            req.resume();
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    if (method !== "GET" && method !== "HEAD") return false;
+
+    const sendUnauthorized = (instance: string): boolean => {
+      const accept = req.headers.accept ?? "";
+      if (accept.includes("application/problem+json")) {
+        const buf = Buffer.from(
+          JSON.stringify({
+            type: "https://is-agentic.com/errors/unauthorized",
+            title: "Unauthorized",
+            status: 401,
+            detail: "需要 API token。",
+            code: "unauthorized",
+            resolution: "请在 Authorization 请求头中提供 'Bearer <token>'。",
+            instance,
+          }),
+        );
+        res.writeHead(401, {
+          "content-type": "application/problem+json; charset=utf-8",
+          "content-length": String(buf.byteLength),
+          "www-authenticate": 'Bearer realm="luup"',
+          ...SECURITY_HEADERS,
+        });
+        res.end(buf);
+      } else {
+        writeJsonBuf(res, 401, UNAUTHORIZED_DETAIL_BUF, { "www-authenticate": 'Bearer realm="luup"' });
+      }
+      return true;
+    };
+
+    if (method === "GET") {
+      if (pathname === "/api/health" || pathname === "/health") {
+        writeJsonBuf(res, 200, HEALTH_OK_BUF);
+        return true;
+      }
+      if (pathname === "/api/readyz" || pathname === "/readyz") {
+        const state = buildReadyState();
+        writeJsonBuf(res, state.status, state.status === 200 ? READY_OK_BUF : Buffer.from(JSON.stringify(state.body)));
+        return true;
+      }
+      if (pathname === "/api/config") {
+        if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized("/api/config");
+        writeJsonBuf(res, 200, Buffer.from(JSON.stringify(projectConfigStatus(mode))));
+        return true;
+      }
+      if (pathname === "/api/autoresearch/tickets") {
+        if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized("/api/autoresearch/tickets");
+        writeJsonBuf(res, 200, store.getTicketsListJson());
+        return true;
+      }
+      if (pathname === "/api/autoresearch/papers") {
+        if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized("/api/autoresearch/papers");
+        writeJsonBuf(res, 200, store.getPapersListJson());
+        return true;
+      }
+      if (pathname.startsWith("/api/autoresearch/papers/")) {
+        const rawId = pathname.slice("/api/autoresearch/papers/".length);
+        if (rawId && !rawId.includes("/")) {
+          let id: string;
+          try {
+            id = decodeURIComponent(rawId);
+          } catch {
+            return false;
+          }
+          if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized(`/api/autoresearch/papers/${id}`);
+          const paperBuf = store.getPaperJson(id);
+          if (!paperBuf) {
+            const accept = req.headers.accept ?? "";
+            if (accept.includes("application/problem+json")) return false;
+            writeJsonBuf(res, 404, PAPER_NOT_FOUND_BUF);
+            return true;
+          }
+          writeJsonBuf(res, 200, paperBuf);
+          return true;
+        }
+      }
+      if (pathname === "/api/autoresearch/mill") {
+        if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized("/api/autoresearch/mill");
+        writeJsonBuf(res, 200, millRegistry.statusJson());
+        return true;
+      }
+      if (pathname === "/api/mcp/servers") {
+        if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized("/api/mcp/servers");
+        writeJsonBuf(res, 200, listMcpServersPublicJson());
+        return true;
+      }
+      if (pathname === "/api/auth/siwc/status") {
+        if (!authorizedHeader(req.headers.authorization)) return sendUnauthorized("/api/auth/siwc/status");
+        writeJsonBuf(res, 200, Buffer.from(JSON.stringify(projectSiwcStatus())));
+        return true;
+      }
+    }
+
+    if (
+      staticDir &&
+      !pathname.startsWith("/api/") &&
+      pathname !== "/api" &&
+      pathname !== "/health" &&
+      pathname !== "/readyz"
+    ) {
+      const asset = resolveStaticWebAsset(staticDir, pathname, method);
+      if (asset) {
+        if (req.headers["if-none-match"] === asset.etag) {
+          res.writeHead(304, {
+            ...SECURITY_HEADERS,
+            ...asset.headers,
+          });
+          res.end();
+          return true;
+        }
+        const acceptEncoding = req.headers["accept-encoding"];
+        const useGzip =
+          method === "GET" &&
+          asset.gzipBody !== null &&
+          typeof acceptEncoding === "string" &&
+          acceptEncoding.includes("gzip");
+        const payload = useGzip ? asset.gzipBody! : asset.body;
+        const headers: Record<string, string> = {
+          ...SECURITY_HEADERS,
+          ...asset.headers,
+          "content-length": String(payload.byteLength),
+          ...(useGzip ? { "content-encoding": "gzip", vary: "accept-encoding" } : {}),
+        };
+        res.writeHead(asset.status, headers);
+        res.end(method === "HEAD" ? undefined : payload);
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  return { app, millRegistry, tryFastNodeRoute };
 }
 
 export type App = ReturnType<typeof createElysiaApp>["app"];
 
 export function createApp(options: ServerOptions): LuupServer {
   const reportError = options.reportError ?? ((message, error) => console.error(message, error));
-  const { app, millRegistry } = createElysiaApp(options);
+  const { app, millRegistry, tryFastNodeRoute } = createElysiaApp(options);
 
   const fetchHandler = async (req: Request): Promise<Response> => {
     try {
-      return applySecurityHeaders(await app.fetch(req));
+      let effectiveReq = req;
+      if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
+        const limit = jsonBodyLimitForPath(safePathname(req.url));
+        if (limit !== null) {
+          const checked = await enforceRequestBodyLimit(req, limit);
+          if (checked instanceof Response) return applySecurityHeaders(checked);
+          effectiveReq = checked;
+        }
+      }
+      return applySecurityHeaders(await app.fetch(effectiveReq));
     } catch (error) {
       reportError("request failed", error);
       const acceptHeader = req.headers.get("accept") ?? "";
@@ -659,7 +1018,7 @@ export function createApp(options: ServerOptions): LuupServer {
             code: "internal_error",
             title: "Internal Server Error",
             detail: "服务器内部错误。",
-            instance: req.url,
+            instance: safePathname(req.url),
           }),
         );
       }
@@ -670,11 +1029,26 @@ export function createApp(options: ServerOptions): LuupServer {
   const hostname = options.hostname ?? "127.0.0.1";
   const port = options.port ?? 0;
 
-  const nodeServer = serve({
-    fetch: fetchHandler,
-    hostname,
-    port,
+  const fallbackListener = getRequestListener(fetchHandler);
+  const nodeServer = createServer((req, res) => {
+    try {
+      if (tryFastNodeRoute(req, res)) return;
+    } catch (error) {
+      reportError("request failed", error);
+      if (!res.headersSent) {
+        writeJsonBuf(res, 500, Buffer.from('{"detail":"服务器内部错误。"}'));
+      }
+      return;
+    }
+    void fallbackListener(req, res);
   });
+
+  nodeServer.headersTimeout = 15_000;
+  nodeServer.keepAliveTimeout = 30_000;
+  nodeServer.maxHeadersCount = 100;
+  nodeServer.requestTimeout = 0;
+
+  nodeServer.listen(port, hostname, 4096);
 
   const ready = nodeServer.listening ? Promise.resolve() : once(nodeServer, "listening").then(() => undefined);
   let stopped: Promise<void> | undefined;
