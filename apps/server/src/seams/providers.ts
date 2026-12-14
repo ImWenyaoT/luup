@@ -4,6 +4,7 @@
  * `LUUP_BASE_URL` / `LUUP_MODEL_ID` 的点；支持本地原子持久化配置。
  */
 
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -81,7 +82,7 @@ function persistOverride(next: ProviderOverride): void {
   const target = resolveConfigPath();
   if (!target) return;
   mkdirSync(dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.tmp`;
+  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
   try {
     chmodSync(tmp, 0o600);

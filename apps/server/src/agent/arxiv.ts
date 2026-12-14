@@ -31,6 +31,7 @@ export type ArxivSearchResult = {
 };
 
 const ENDPOINT = "https://export.arxiv.org/api/query";
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 // 沿用 Python 期 `app/agent/tools/arxiv.py`（ADR-0004 已删）的 `httpx.Timeout(30.0)` 同一个数。
 // 原值 10s 是拍脑袋的：canary 现场两次 `arxiv_search` 都卡在这条线上超时，而同一时刻
 // arXiv 直连是健康的（简单查询 1.3–1.6s）——超的不是网络，是模型生成的复杂检索式，
@@ -149,6 +150,7 @@ export async function searchArxiv(
   };
 
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return failure(
       query,
       response.status === 429 ? "rate_limited" : "source_unavailable",
@@ -159,7 +161,8 @@ export async function searchArxiv(
 
   let entries: any[];
   try {
-    const feed = parser.parse(await response.text())?.feed;
+    const rawXml = await readBoundedText(response, MAX_RESPONSE_BYTES);
+    const feed = parser.parse(rawXml)?.feed;
     entries = Array.isArray(feed?.entry) ? feed.entry : [];
   } catch (error) {
     return failure(query, "failed", "arXiv returned unparsable Atom", {
@@ -184,6 +187,28 @@ export async function searchArxiv(
     records,
     execution,
   };
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return response.text();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Response exceeded maximum size");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder("utf-8").decode(Buffer.concat(chunks, total));
 }
 
 /** arXiv 的 `published` 是 ISO 时间戳；取发表年份供引用元数据比对。 */

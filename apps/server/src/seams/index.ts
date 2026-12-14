@@ -8,6 +8,7 @@ export {
   getMcpServer,
   listMcpServers,
   listMcpServersPublic,
+  listMcpServersPublicJson,
   openEnabledMcpSession,
   probeMcpServer,
   sanitizeToolName,

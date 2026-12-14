@@ -21,10 +21,13 @@ function composePaperStore(fsStore: PaperStore, dbStore: AutoresearchStore): Pap
   };
 }
 
+const IDLE_JSON_BUFFER = Buffer.from('{"status":"idle"}');
+
 /** 进程内单战役，接入 AutoresearchStore 持久化与重启恢复。 */
 export class MillRegistry {
   #mill: ResearchMill | null = null;
   #restoredSnapshot: MillSnapshot | null = null;
+  #restoredJsonCache: Buffer | null = null;
   readonly #deps: MillRegistryDeps;
 
   constructor(deps: MillRegistryDeps) {
@@ -36,6 +39,15 @@ export class MillRegistry {
     if (this.#mill) return this.#mill.snapshot();
     if (this.#restoredSnapshot) return structuredClone(this.#restoredSnapshot);
     return { status: "idle" };
+  }
+
+  statusJson(): Buffer {
+    if (this.#mill) return this.#mill.snapshotJson();
+    if (this.#restoredSnapshot) {
+      this.#restoredJsonCache ??= Buffer.from(JSON.stringify(this.#restoredSnapshot));
+      return this.#restoredJsonCache;
+    }
+    return IDLE_JSON_BUFFER;
   }
 
   start(input: StartMillInput): MillSnapshot {
@@ -61,6 +73,7 @@ export class MillRegistry {
     const snapshot = mill.start(input);
     this.#mill = mill;
     this.#restoredSnapshot = null;
+    this.#restoredJsonCache = null;
     return snapshot;
   }
 

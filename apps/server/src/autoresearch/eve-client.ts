@@ -114,8 +114,15 @@ export async function runEveResearch(
   let ticketId: string | undefined;
   const markInterrupted = () => {
     if (ticketId) {
-      options.store.abortResearchTicket(ticketId);
+      const id = ticketId;
       ticketId = undefined;
+      try {
+        if (options.store.isReady()) {
+          options.store.abortResearchTicket(id);
+        }
+      } catch {
+        /* Store may already be closed during server shutdown. */
+      }
     }
   };
   options.abortSignal?.addEventListener("abort", markInterrupted, { once: true });

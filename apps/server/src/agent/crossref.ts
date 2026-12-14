@@ -30,6 +30,7 @@ export type CrossrefSearchResult = {
 const ENDPOINT = "https://api.crossref.org/works";
 const CALL_TIMEOUT_MS = 10_000;
 const MIN_INTERVAL_MS = 1_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 // Crossref 的 polite pool：带上能联系到人的 User-Agent 就进较宽松的队列，
 // 匿名请求会被丢进 public pool，限流更紧且随时可能变。
@@ -148,6 +149,7 @@ export async function searchCrossref(
     elapsed_ms: Date.now() - startedAt,
   };
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return failure(
       query,
       response.status === 429 ? "rate_limited" : "source_unavailable",
@@ -158,7 +160,8 @@ export async function searchCrossref(
 
   let items: unknown[];
   try {
-    const json = (await response.json()) as { message?: { items?: unknown[] } } | null;
+    const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
+    const json = JSON.parse(text) as { message?: { items?: unknown[] } } | null;
     items = Array.isArray(json?.message?.items) ? json.message.items : [];
   } catch (error) {
     return failure(query, "failed", "Crossref returned unparsable JSON", {
@@ -185,4 +188,26 @@ export async function searchCrossref(
     records,
     execution,
   };
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return response.text();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Response exceeded maximum size");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder("utf-8").decode(Buffer.concat(chunks, total));
 }

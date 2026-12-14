@@ -1,7 +1,7 @@
 import type { Assignment, ResearchTicket } from "../../src/autoresearch/domain.ts";
 import { groundedDrafts } from "../../src/autoresearch/domain.ts";
 import { evaluateAutoresearchGate, formatGateDelivery } from "../../src/autoresearch/gate.ts";
-import { openResearchStore } from "../../src/autoresearch/store/sqlite.ts";
+import { withSharedResearchStore } from "../../src/autoresearch/store/sqlite.ts";
 import type { CritiqueResult } from "../../src/autoresearch/types.ts";
 
 export type SourceAgent = "literature" | "documents" | "web";
@@ -37,8 +37,7 @@ function addAssignment(ticket: ResearchTicket, role: Assignment["role"], round: 
 
 export async function startResearch(sessionId: string, callId: string, question: string, allowCreate: boolean) {
   "use step";
-  const store = openResearchStore();
-  try {
+  return withSharedResearchStore((store) => {
     const ticket = store.claimResearchWorkflow(sessionId, callId, question, allowCreate);
     if (ticket.status === "failed") throw new Error("研究任务已结束。");
     const catalog = store
@@ -51,15 +50,12 @@ export async function startResearch(sessionId: string, callId: string, question:
       nextRound: ticket.critiques.length + 1,
       existing: ticket.deliveryText ? delivery(ticket) : null,
     };
-  } finally {
-    store.close();
-  }
+  });
 }
 
 export async function prepareRetrieval(id: string, round: number, catalog: string) {
   "use step";
-  const store = openResearchStore();
-  try {
+  return withSharedResearchStore((store) => {
     const targets: SourceAgent[] = catalog ? ["documents"] : ["literature", "web"];
     const ticket = store.updateResearchTicket(id, (ticket) => {
       if (round > ticket.critiques.length + 1) throw new Error("上一轮评审尚未结束。");
@@ -89,9 +85,7 @@ export async function prepareRetrieval(id: string, round: number, catalog: strin
       return assignment ? [{ name, assignmentId: assignment.id }] : [];
     });
     return { targets: pending, prompt };
-  } finally {
-    store.close();
-  }
+  });
 }
 
 export async function prepareReview(
@@ -102,8 +96,7 @@ export async function prepareReview(
   { kind: "ready"; prompt: string; assignmentId: string } | { kind: "failed"; error: string } | { kind: "reviewed" }
 > {
   "use step";
-  const store = openResearchStore();
-  try {
+  return withSharedResearchStore((store) => {
     const ticket = store.updateResearchTicket(id, (ticket) => {
       if (round > ticket.critiques.length + 1) throw new Error("上一轮评审尚未结束。");
       if (round <= ticket.critiques.length || ticket.status === "awaiting_assess") return;
@@ -161,15 +154,12 @@ export async function prepareReview(
     );
     if (!reviewer) throw new Error("本轮尚未开始评审。");
     return { kind: "ready", prompt, assignmentId: reviewer.id };
-  } finally {
-    store.close();
-  }
+  });
 }
 
 export async function assessReview(id: string, round: number, critique: CritiqueResult) {
   "use step";
-  const store = openResearchStore();
-  try {
+  return withSharedResearchStore((store) => {
     const ticket = store.updateResearchTicket(id, (ticket) => {
       if (round <= ticket.critiques.length) return;
       const review = ticket.assignments.find(
@@ -219,15 +209,12 @@ export async function assessReview(id: string, round: number, critique: Critique
     });
     if (ticket.status === "failed") throw new Error("研究任务已停止。");
     return ticket.deliveryText ? delivery(ticket) : null;
-  } finally {
-    store.close();
-  }
+  });
 }
 
 export async function failResearch(id: string, error: string) {
   "use step";
-  const store = openResearchStore();
-  try {
+  await withSharedResearchStore((store) => {
     store.updateResearchTicket(id, (ticket) => {
       if (ticket.finishedAt) return;
       const at = new Date().toISOString();
@@ -239,7 +226,5 @@ export async function failResearch(id: string, error: string) {
         assignment.finishedAt = at;
       }
     });
-  } finally {
-    store.close();
-  }
+  });
 }

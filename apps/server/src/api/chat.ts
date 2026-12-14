@@ -9,16 +9,29 @@ import { messageText, researchIntent, requestResearchChoice } from "./research-i
 
 import { documentsSchema } from "../autoresearch/tools/documents.ts";
 
+const MAX_CHAT_MESSAGES = 100;
+const MAX_MESSAGE_PARTS = 32;
+const MAX_PART_TEXT_CHARS = 32_000;
+
 const chatBody = z.object({
   documents: documentsSchema.optional(),
   messages: z
     .array(
       z.object({
         role: z.enum(["user", "assistant"]),
-        parts: z.array(z.object({ type: z.string(), text: z.string().optional(), data: z.unknown().optional() })),
+        parts: z
+          .array(
+            z.object({
+              type: z.string().max(64),
+              text: z.string().max(MAX_PART_TEXT_CHARS).optional(),
+              data: z.unknown().optional(),
+            }),
+          )
+          .max(MAX_MESSAGE_PARTS),
       }),
     )
-    .min(1),
+    .min(1)
+    .max(MAX_CHAT_MESSAGES),
 });
 
 export async function handleChat(request: Request, body: unknown, deps: AutoresearchChatDeps): Promise<Response> {

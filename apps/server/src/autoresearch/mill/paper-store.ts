@@ -11,6 +11,9 @@ export type PaperStore = {
 export function createFsPaperStore(rootDir: string = join(process.cwd(), "outputs", "papers")): PaperStore {
   return {
     save(paper) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(paper.id)) {
+        throw new Error(`invalid paper id: ${paper.id}`);
+      }
       mkdirSync(rootDir, { recursive: true });
       const path = join(rootDir, `${paper.id}.md`);
       const frontmatter = [
